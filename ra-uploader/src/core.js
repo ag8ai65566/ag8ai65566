@@ -78,6 +78,8 @@
   }
 
   var TEXT_DATE = /^\s*(\d{1,2})\/(\d{1,2})\/(\d{4})\s*$/;
+  /* Times typed as text, e.g. '00:39', '7:54:00', '7:54 PM'. */
+  var TEXT_TIME = /^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?$/i;
 
   /* Reads one cell into a normalised shape.
        kind: 'empty' | 'text-date' | 'serial-date' | 'time' | 'number' | 'text'
@@ -105,6 +107,15 @@
       var mo = +m[1], d = +m[2], y = +m[3];
       if (mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
         return { kind: 'text-date', date: new Date(Date.UTC(y, mo - 1, d)), raw: s };
+      }
+    }
+    var t = TEXT_TIME.exec(s);
+    if (t) {
+      var h = +t[1], mi = +t[2], se = t[3] ? +t[3] : 0, ap = t[4] && t[4].toUpperCase();
+      if (ap === 'PM' && h < 12) h += 12;
+      if (ap === 'AM' && h === 12) h = 0;
+      if (h <= 23 && mi <= 59 && se <= 59) {
+        return { kind: 'time', fraction: (h * 3600 + mi * 60 + se) / 86400, raw: s };
       }
     }
     return { kind: 'text', raw: s };
