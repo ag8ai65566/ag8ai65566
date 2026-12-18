@@ -1,0 +1,347 @@
+# 交接文件：wan-video 從頭到現在（寫於 2026-12-18）
+
+這份是寫給**接手的 Claude 對話**的（使用者也看得懂）。之前的開發都在 Claude 的雲端對話裡做，
+2026-12-18 使用者決定改用**本機模式**的新對話繼續。雲端對話裡的紀錄新對話看不到，
+所以該知道的事都整理在這裡。每次都要遵守的規則在 [`../CLAUDE.md`](../CLAUDE.md)。
+
+---
+
+## 0. 接手後先做這幾件事
+
+1. **確認資料夾**：
+   - 你現在開在哪裡？是 git clone，還是使用者的安裝資料夾？
+   - 開發要在 git clone 的 `claude/local-image-to-animation-ai-375zyw` 分支上做。沒有 clone 就問使用者要放哪
+     （C 槽快滿，建議放 E 槽），再 `git clone https://github.com/ag8ai65566/ag8ai65566`，
+     然後 `git checkout claude/local-image-to-animation-ai-375zyw`。
+2. **找到使用者的安裝資料夾**：
+   - `%LOCALAPPDATA%\wan-video-launcher.txt` 裡那一行就是 `update-and-start.bat` 記住的位置。
+   - 沒有這個檔案的話，常見位置是 `C:\anim\wan-video`、`C:\anim`、`E:\wan-video`、`E:\anim`。
+3. **確認搬家做了沒**（第 2 節）。使用者 2026-12-18 說「更新好了」，但還沒確認 `move-to-drive.bat` 跑了沒。
+4. **在 Windows 上跑一次測試**：`venv\Scripts\python.exe tests\test_flow.py`。
+   這是 PowerShell 腳本**第一次真的被檢查語法**，雲端一直沒辦法做。
+5. **問使用者**接下來要先做什麼，例如：
+   - 釘啟動檔（第 2 節）。
+   - 恢復 Codex 審查（見 `CLAUDE.md`）。
+   - 第 7 節的 P0「本機自我檢測」：第一次在 GPU 上真的生成。
+
+---
+
+## 1. 目的與使用者
+
+- **目的**：在使用者自己的電腦上做 AI 圖片和影片。
+  - 不用帳號，不經過任何服務的內容審查。
+  - 動漫和寫實都要，**包含成人內容**。
+  - 顯卡不夠時可以租雲端 GPU（Runpod），但成人內容和金鑰的處理要守規矩（`CLAUDE.md`）。
+- **使用者**：
+  - 不寫程式，用中文溝通（回覆用繁體中文）。
+  - 遇到限制會不耐煩，所以要直接、具體地講「按哪裡、會看到什麼」。
+  - 會要求「全面檢查、找最新的、查社群」：做研究時要對照 Hugging Face、CivitAI、ComfyUI 的更新紀錄，並寫上查證日期。
+- **使用者的興趣**：
+  - 圖生短影片、動漫角色（含 Hololive）、漫畫分鏡、AI 短劇。
+  - 角色 LoRA。
+  - 找出某張圖用了哪些畫師風格，並把它混出來。
+- **硬體**：Windows、RTX 3080 10GB、32GB RAM。很多新模型在 10GB 上要量化或把權重放到記憶體，
+  所以每個模型都要寫清楚 10GB 跑不跑得動。
+
+---
+
+## 2. 使用者電腦的現況（2026-12-18）
+
+- **C 槽快滿**。已經做了 `move-to-drive.bat`（commit 5aaa72c）把整個安裝資料夾搬到 E 槽：
+  1. 先完整複製，逐檔核對大小。
+  2. 問使用者要不要刪舊的，按 Y 才刪。
+  3. 刪完在舊位置留一個目錄連結（junction），舊路徑照樣能用。
+  4. 同時更新 `%LOCALAPPDATA%\wan-video-launcher.txt`。
+  5. 最後問要不要清 pip／uv 快取、要不要把 Hugging Face 快取也搬過去。
+
+  **使用者已經更新，但還沒確認搬了沒。** 檢查方法：
+  - 看記憶檔：`E:\...` 開頭表示已複製並核對完成。
+  - 看 E 槽有沒有同名資料夾。
+  - 看舊位置是不是 junction：`dir` 會顯示 `<JUNCTION>`。
+
+  這支腳本**還沒在 Windows 上實跑過**。出錯的話，紀錄在 `%TEMP%\anim-move.log`。
+- **啟動檔**：使用者要「把啟動檔釘起來」，一直沒做成，因為雲端碰不到他的電腦。
+  2026-12-18 把 `update-and-start.bat` 傳進對話讓使用者下載放桌面，不確定他放了沒。
+  - Windows 不讓程式自己釘到工作列，`.bat` 也不能直接釘。
+  - 做法：建一個捷徑，目標設 `%ComSpec% /c "<路徑>\update-and-start.bat"`，放桌面和開始功能表。
+    之後使用者對它按右鍵 →「釘選到工作列」。
+  - 本機模式下可以用 PowerShell 的 `WScript.Shell` 幫他建好這個捷徑。
+- **更新方式**：`update-and-start.bat` 的選單是：
+  - `1` 更新後啟動
+  - `2` 只啟動
+  - `3` 只更新
+  - `4` WanGP
+
+  更新會下載開發分支的 zip（見 `CLAUDE.md`「版控與發布」）。
+- **Remote Control**：使用者的電腦（Windows）在 Remote Control 清單裡有幾個別的資料夾，
+  但沒有一個能給雲端對話用，所以雲端對話一直碰不到他的電腦。使用者覺得雲端限制太多，改用本機模式。
+
+---
+
+## 3. 架構
+
+```
+wan-video/
+  app/                 FastAPI 後端（Python）
+    server.py          所有 API、工作佇列、分頁背後的邏輯（約 6200 行）
+    static/index.html  整個前端（單一檔案，約 9300 行，原生 JS）
+    images.py          圖片底模目錄＋建 ComfyUI 圖（文生圖、圖生圖、ControlNet、IP-Adapter、改圖）
+    workflow.py        影片模型的 ComfyUI 圖（Wan 2.2、Hunyuan 1.5、LTX、MiniMax H3…）
+    registry.py        可下載的模型目錄（檔名、repo、大小都從 HF API 讀）
+    comfy_client.py    ComfyUI HTTP＋websocket 用戶端；validate() 送出前用 /object_info 檢查每個節點和檔名
+    runpod.py          租 Runpod GPU、開機、送工作、關機（REST API v2）
+    其他               每個模組第一行 docstring 都寫了它做什麼（見下表）
+  cloud/               租來的機器上跑的東西：bootstrap.sh（裝固定版 ComfyUI＋三個節點套件）、
+                       agent.py（缺檔上傳、狀態）、gate.py（只認開機時產生的憑證）
+  tests/               test_flow.py（主測試，約 11000 行）＋假的 ComfyUI／Runpod／CivitAI／訓練器
+                       schema_core.json（真的 ComfyUI 0.49.2 匯出的節點結構）、dump_schema.py
+                       browser_check.js、ui_smoke.js（選用，Playwright 跑前端）
+  *.bat / *.ps1        Windows：install、start、update、update-and-start、move-to-drive、wangp、setup-codex
+  docs/                使用手冊與各功能教程（guide.md 是總手冊）
+  .env                 （使用者電腦上）MODEL、LORAS、COMFY_ARGS、CIVITAI_API_KEY、HF_TOKEN、RUNPOD_API_KEY…
+```
+
+執行時的樣子：
+- `start-windows.ps1` 開兩個黑色視窗：ComfyUI（127.0.0.1:8188）和 app（127.0.0.1:8000），瀏覽器開 8000。
+- 本機用安裝資料夾裡的 ComfyUI；雲端模式時，工作送到租來的機器（經過 gate 的憑證）。
+- 成品在 `data\outputs\`，模型在 `ComfyUI\models\`。
+
+`app/` 每個模組一句話：
+
+| 模組 | 做什麼 |
+| --- | --- |
+| approach.py | 自動逼近：生圖、評分、修正，一輪一輪逼近原圖 |
+| artistlab.py | 繪師實驗室：一次試一大批畫師標籤、自動混合找最像的畫風 |
+| artists.py | 畫師標籤清單：每個底模的寫法、這個模型聽不聽得懂 |
+| assemble.py | 把一集裡採用的鏡頭接成一支影片 |
+| charpacks.py | 角色包：一支 LoRA 的整組角色，一鍵出提詞 |
+| check.py | 執行前檢查：ComfyUI、節點、模型檔、每個工作流程 |
+| civitai.py | CivitAI 瀏覽與 LoRA 下載 |
+| claims.py | app 對使用者講的每一句「事實」，以及它的依據 |
+| comfyboot.py | 找到並啟動這台電腦的 ComfyUI |
+| comics.py | 漫畫頁：格子版型、合成、對白框 |
+| config.py | 從環境變數讀設定（見 `.env.example`） |
+| controlnets.py | ControlNet 目錄（SDXL 系＋Anima 的 LLLite，分 family） |
+| downloader.py | 模型下載，可續傳、先檢查磁碟空間 |
+| envfile.py | 讀寫 `.env` |
+| experiments.py | 固定 seed 掃參數、盲測比較 |
+| hfhub.py | 貼 Hugging Face 網址、挑檔案下載 |
+| inspect_image.py | 看圖猜設定（檔案裡的中繼資料＋看圖） |
+| kaloscope.py | 畫風向量：這張圖像哪些畫師、兩個畫風有多像 |
+| library.py | 工作紀錄與成品管理 |
+| localonly.py | 只有 app 自己的頁面能下指令（擋跨站請求、DNS rebinding） |
+| naiweights.py | 把 NovelAI 的權重語法換成 ComfyUI 認得的 |
+| pagelayout.py | 從現成的漫畫頁找出格子 |
+| posebook.py | 動作／姿勢提詞庫（含 `BLOCKED_TAGS`） |
+| promptbook.py | 匯入使用者自己的提詞範例並可搜尋 |
+| promptdoctor.py | 生成前的提詞健康檢查 |
+| promptmerge.py | 把畫風配方併進提詞而不弄壞原本的 |
+| prompts.py | ComfyUI 文字框本身做不到的提詞小技巧 |
+| quicktags.py | 常用標籤快選，附知名度 |
+| refnames.py | Hololive 成員中文名 → 角色 |
+| refs.py | 官方參考圖庫：分角色、一鍵當來源圖或構圖參考 |
+| reverse.py | 反推：一張圖 → 照著做會最像的配方 |
+| runner.py | 一鍵排完一整集的鏡頭 |
+| shortdrama.py | 短劇：分鏡表、每顆鏡頭要生什麼、哪裡有問題 |
+| sources.py | 只知道檔名時，判斷模型檔從哪來 |
+| styles.py | 畫風配方（渲染、光線、構圖組合） |
+| tags.py | 看圖猜 danbooru 標籤 |
+| training.py | 角色 LoRA 訓練：資料集規劃、檢查、產生設定檔 |
+| updates.py | 發現有新版本（LoRA、模型） |
+| upscalers.py | GAN 放大模型 |
+| wangp.py | WanGP（另一個 app）的安裝與啟動 |
+| watcher.py | 拖檔案模式：inbox 進、outputs 出 |
+| wfimport.py | 執行使用者匯出的 ComfyUI 工作流程 |
+
+---
+
+## 4. 功能總覽（前端九個分頁）
+
+詳細用法在 [`guide.md`](guide.md)，下面是每個分頁有什麼、核心邏輯在哪。
+
+- **影片**（`workflow.py`）：
+  - 圖＋指令 → 幾秒影片，模型有 Wan 2.2 I2V（fp8／Q8／Q4／5B）、HunyuanVideo 1.5、LTX-2.5、MiniMax H3。
+  - 首尾幀、補幀（RIFE／FILM）、放大。
+  - 最下面是 WanGP「自動導演」，它是另一個 app，由 `wangp-windows.ps1` 安裝。
+- **圖片**（`images.py`）：
+  - 底模：SDXL 系（NoobAI、Illustrious、Pony、Juggernaut、LUSTIFY、BigLust、CyberRealistic Pony、epiCRealism XL、SDXL）、
+    Z-Image Turbo、Anima、MOSS-Image、Kromoss、Qwen-Image 2.1 Edit。
+  - ControlNet：SDXL 系＋Anima 的 LLLite，選單只列跟底模同一家的。
+  - IP-Adapter：只限 SDXL，是不用訓練的一次性 LoRA。
+  - 高解析重繪、放大、LoRA、角色包、畫風配方、畫師清單、提詞權重（Ctrl+↑↓）、提詞健康度。
+  - 同一頁還有：
+    - 漫畫分鏡（`comics.py`）：全彩，可照現成的一頁換角色重畫，這只能用 SDXL。
+    - 看圖猜設定／反推（`inspect_image.py`、`reverse.py`）：讀 NovelAI、A1111、CivitAI 的中繼資料，
+      看圖猜標籤，「照這樣做會最像」的配方，自動逼近。
+    - 繪師實驗室（`artistlab.py`、`kaloscope.py`）。
+- **素材庫**（`library.py`、`experiments.py`）：所有成品，以及固定 seed 的參數實驗。
+- **提詞庫**（`posebook.py`、`promptbook.py`）：動作／姿勢庫，以及匯入使用者自己的範例。
+- **短劇**（`shortdrama.py`、`runner.py`、`assemble.py`）：
+  - 快速入口：上傳圖 → 選模型 → 打指令 → 生成。
+  - 整集流程：分鏡表 → 每顆鏡頭的關鍵幀和影片 → 批次生成 → 接成一支，每顆鏡頭可以掛音檔。
+- **訓練角色**（`training.py`）：
+  - 從「我有一些圖」到可以直接執行的 kohya 等訓練設定。
+  - 雲端訓練：在 Runpod 上用 kohya sd-scripts 訓練，再抓回本機。要勾同意才會開始。
+- **LoRA**（`civitai.py`、`updates.py`）：搜尋並安裝 CivitAI 的 LoRA 和底模、檢查更新。
+- **模型**（`registry.py`、`downloader.py`、`hfhub.py`）：
+  - 下載影片模型、放大、補幀、ControlNet、看圖分析模型。
+  - 也能貼 Hugging Face 網址匯入。gated 的倉庫要先在網站上按同意。
+- **設定**：
+  - 金鑰（存進 `.env`）、ComfyUI 參數、一鍵更新 ComfyUI。
+  - 雲端 GPU 卡片：頁首有「在哪裡跑：本機／雲端」的開關。
+
+另外還有拖檔案批次模式（`watcher.py`），以及執行使用者匯出的 ComfyUI 工作流程（`wfimport.py`）。
+
+---
+
+## 5. 開發歷程
+
+細節請看 `git log`，每個 commit 訊息都寫了原因和查證方式。下面是主線：
+
+- **2026-07**：repo 一開始是**東京餐廳訂位系統**（`prototype/`、`scraper/`），它是另一個專案，也是 repo 的預設分支。
+- **2026-08-13～17　wan-video 誕生**：
+  - Wan 2.2 圖生影片、模型選單與 app 內下載、Windows 教學。
+  - 修好 PowerShell 5.1 讀不懂腳本的問題（因此有 BOM＋CRLF 規則）。
+  - 文生圖、成品庫、CivitAI LoRA 瀏覽。
+  - `update.bat`，後來改成「全有全無」，不會更新到一半。
+  - 漫畫分鏡、看圖猜設定、提詞庫、角色包、畫師風格、NoobAI。
+  - UI/UX 檢查、Codex 安裝腳本、姿勢庫、提詞權重。
+- **2026-08-23**：
+  - 官方參考圖庫、實驗模式（固定 seed、內容雜湊、盲測）、風格靈感庫、提詞合併與健康度。
+  - **Codex 嚴格審查兩輪**（`docs/codex-review-brief.md`、`docs/review-response.md`、`docs/review-round2.md`），
+    還用實測推翻了自己的一個說法。
+- **2026-09-05～09**：
+  - LTX-2.5（gated 下載）。
+  - **短劇分頁**：先研究，再做分鏡、生成、接片、配音檔，跟 Codex 討論三輪。
+  - 寫實真人線（底模、攝影配方）、角色 LoRA 訓練分頁。
+  - MiniMax H3、Hugging Face 貼網址、匯入官方工作流程。
+  - 一連串穩定性修正：ComfyUI 忙的時候被誤判斷線、進度卡在 100%……
+- **2026-11-12～13**：
+  - **雲端 GPU**：Runpod v2、agent、開機腳本、驗證門。
+  - **反推**（圖 → 配方）、Z-Image Turbo、Anima、自動逼近、IP-Adapter、Qwen-Image Edit、雲端訓練 LoRA。
+- **2026-11-25～27**：
+  - **繪師實驗室**、`update-and-start.bat`、WanGP。
+  - 一輪安全／可靠性檢查：`localonly.py` 擋跨站請求、下載前檢查空間、讀 NovelAI 和 CivitAI 的中繼資料。
+  - 總手冊 `guide.md`。
+  - **畫師辨識的實測**（f6bf47c，細節在 [`artist-id-test.md`](artist-id-test.md)）：
+    - Kaloscope 3.0 用的是它沒看過的 492 張圖，涵蓋 60 位畫師。
+    - 一張圖第一名就猜對 69%，三張 81%，五張 84%。
+    - AI 生成的圖裡，提詞上的畫師只有 5% 出現在前五名。換句話說，AI 圖認不出它用的畫師標籤，這點要老實講。
+    - 另外試過「AI 圖對照庫」，前五名 54%，**還沒做進 app**。
+- **2026-12-18**：
+  - 研究報告「專案升級盤點 2026-12」，是使用者的私人 Claude artifact：
+    https://claude.ai/artifact/Dr2E8gi9Jnc5Z46fVqzsVe 。重點整理在第 7 節。
+  - `move-to-drive.bat`（5aaa72c）。
+  - **圖片升級**（a69f910）：
+    - 新增 MOSS-Image、Kromoss。
+    - Anima 改成 `@畫師` 寫法，加上 Anima 自己的 ControlNet-LLLite，ControlNet 依底模分家。
+    - 雲端固定版本和測試用的節點結構升到 ComfyUI 0.49.2。
+  - 同一天，使用者決定改用本機模式的新對話接手。
+
+---
+
+## 6. 驗證到哪裡（老實版）
+
+**有做到的：**
+- `tests/test_flow.py`：4096 項全部通過（2026-12-18，雲端 Linux）。
+  涵蓋 API、工作流程、下載續傳、假 Runpod 規格檢查、腳本格式、前端接線等。
+- 真的 ComfyUI 的**結構驗證**（送 `/prompt` 讓 ComfyUI 自己檢查，模型檔是空的佔位檔）：
+  - 早期 0.33.0：154 種影片／圖片組合。
+  - 0.45.0：Z-Image、Anima、Qwen Edit、IP-Adapter 等。
+  - 0.49.2：MOSS-Image、Kromoss、Anima＋LLLite，以及 Z-Image、Anima、Illustrious＋SDXL ControlNet、
+    Qwen Edit＋參考圖、存影片節點。
+- 雲端開機腳本在 CPU 上實跑過：
+  - 0.45.0 時：缺檔 → 上傳 → ComfyUI 看得到 → 經驗證門跑完。
+  - 0.49.2 時：開機、三個節點套件載入、沒帶憑證被擋（401）、經驗證門跑完。
+
+**沒做到的：**
+- **沒有任何紀錄顯示這個專案的工作流程在 GPU 上真的生成過一張圖或一段影片。**
+- 沒有實際租過 Runpod。
+- `move-to-drive.ps1`、WanGP 的 Windows 腳本沒在 Windows 上跑過。
+  雲端也沒辦法檢查 PowerShell 語法，因為自動模式的安全檢查不讓執行下載來的 pwsh。
+  `install`、`start`、`update` 使用者實際用過。
+- 10GB 跑不跑得動，多半是依檔案大小推算的。
+- Anima 的「線稿」「塗鴉」兩支 LLLite 沒有官方範本，前處理該選哪個沒核對過。
+- 各模型的成人內容能力：
+  - Anima 有分級標籤。
+  - MOSS-Image 官方負面提詞有 `nsfw`，這裡拿掉了。
+  - 其他多半沒有公開資料，也沒實測。
+
+---
+
+## 7. 待辦（依 2026-12-18 的盤點報告，已完成的劃掉）
+
+**P0 先做：**
+- **本機自我檢測**：一鍵讓每個已下載的模型生一張小圖或一秒影片，回報成功與否、耗時、顯存。
+  這是第一次真的驗證整個專案。本機模式終於能做。
+- ~~ComfyUI 升到 0.49.x~~（雲端已固定 0.49.2，本機更新時會 git pull）。
+- **顯存建議改成 Dynamic VRAM**：0.49 起 NVIDIA 預設開著，放不下的權重自動從記憶體串流。
+  - 實測後拿掉 `--lowvram`／`--normalvram` 的建議。
+  - 據說 `--normalvram` 會關掉它，這點**沒驗證**。
+  - Windows 安裝腳本目前對 10GB 卡寫 `COMFY_ARGS=--lowvram`。
+- Anima 升級包：
+  - ~~LLLite~~、~~繪師實驗室認得 `@` 寫法~~。
+  - **Anima-2.9B 沒做**：它的文字編碼器要作者自己的 ComfyUI 節點，核心 ComfyUI 只支援 0.6B。
+    要不要裝那個自訂節點，問使用者。
+- **影片路線改版**：
+  - 社群已從 Wan 2.2 轉到 MiniMax H3：近 30 天新 LoRA 277 比 12。
+  - H3 改成雲端預設，加社群量化、Turbo LoRA、長鏡頭；Wan 2.2 留作本機路線。
+  - 更正 README 裡「Wan 2.2 的 NSFW 生態最完整」。
+
+**P1 接著做：**
+- ~~MOSS-Image／Kromoss~~。
+- **Kaloscope Style Adapter**：在 MOSS／Krea 2 上直接用參考圖決定畫風，不用一組一組試畫師。
+- **短劇聲音**：
+  - ACE Music 配樂（ComfyUI 0.49 原生支援）。
+  - 一個能在頁面上直接用的配音，含台灣腔，例如 BreezyVoice。
+  - LTX-2.5 用聲音生對嘴鏡頭。
+- 影片放大（FlashVSR 當預設、SeedVR2 當高品質）、BiRefNet v2 去背、去閃爍。
+- **本機 LLM**（Qwen4-35B-A3B 或 Gemma 4）負責提詞、反推、劇本，取代送雲端的步驟，成人內容就不用出門。
+
+**P2 有空再做：**
+- 「官方範本執行器」：讓 LTX-2.3、Wan S2V／Animate、Qwen3-TTS、CosyVoice 3 這些「只下載」的模型能直接跑。
+- FLUX 3 klein（本機改圖、多張參考）、Krea 2、Ideogram 4.6、MiniMax H3 Image（雲端）。
+- 訓練分頁加 H3、Anima、MOSS、Krea 2 的預設。
+- 下載加速（hf_xet 多連線）、模型分頁的「社群最近在用什麼」、新的標籤器。
+- 把「AI 圖對照庫」（前五名 54%）做進 app。
+
+報告裡的數字（LoRA 數、檔案大小、顯存）是 2026-12-18 查的，做之前要重新查證。
+
+---
+
+## 8. 做過的決定和原因
+
+- **Anima 的 ControlNet**：用核心 ComfyUI 0.49 的 `ModelPatchLoader`＋`AnimaLLLiteApply`，照官方範本：
+  - 萬用 v2 先 Canny（0.17／0.45）再反白。
+  - 強度上限 2。
+  - LLLite 掛在載入模型之後、LoRA 之前。
+  - 漫畫模式只能用 SDXL 的 ControlNet。
+- **MOSS-Image**：照官方範本，25 步、CFG 2.5、er_sde。官方負面提詞的 `nsfw` 拿掉。
+  Kromoss 的 8 步 LoRA 是實驗性的。
+- **畫師辨識**：結果要照實測講（第 5 節），不要誇大。
+- **IP-Adapter**：只給 SDXL，不提供 FaceID。
+- **雲端**：成人內容會經過使用者自己租的機器，這點寫在 README 的隱私段落。
+  金鑰只送各自的網域，Runpod key 不進機器。
+- 雲端對話裡安全檢查擋掉的事，**本機也不要繞過**：
+  - 用鏡像站讀 X／Twitter。
+  - 執行下載來的外部程式碼。
+- 研究報告**刻意不收**換臉、真人替換、真人對嘴（見 `CLAUDE.md` 界線）。
+
+---
+
+## 9. 文件地圖
+
+| 檔案 | 內容 |
+| --- | --- |
+| `README.md` | 總覽：模型、硬體、安裝、每個功能、界線、出問題時 |
+| `docs/guide.md` | 使用手冊：從安裝到每個分頁，給使用者看的 |
+| `docs/start-here.md` | 給完全新手：底模、LoRA、畫風配方是什麼 |
+| `docs/windows-tutorial.md` | Windows 安裝每一步 |
+| `docs/faq.md` | 常見問題（金鑰、ComfyUI 更新、LoRA 共存…） |
+| `docs/video-models.md` | 影片模型與 gated 下載 |
+| `docs/short-drama.md` | 短劇做法與研究 |
+| `docs/photoreal.md` | 寫實真人線與角色訓練 |
+| `docs/artists.md`、`docs/artist-id-test.md` | 畫師清單；畫師辨識實測 |
+| `docs/experiments.md`、`docs/style-library.md`、`docs/pose-library.md`、`docs/prompt-weights.md` | 各功能教程 |
+| `docs/reference-art.md`、`docs/character-packs.md`、`docs/comic-restage.md` | 參考圖、角色包、漫畫重畫 |
+| `docs/codex-mcp.md`、`docs/codex-review-brief.md`、`docs/review-*.md`、`docs/spec-review.md`、`docs/refs-review.md` | Codex 設定與歷次審查紀錄 |
