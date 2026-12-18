@@ -40,6 +40,8 @@ What it checks every week:
       └─ 17DEC/                           <- last verified week; the starting point for next week
    ```
    `.github` is a hidden folder on Mac. Show it with Cmd+Shift+. in Finder.
+
+   **Can't use the zip?** Use `AutoZone-RA-skill-all-in-one.md` instead: attach that single file to Copilot and ask it to unpack it (the steps are at the top of that file). It recreates the same files. Last week's verified results (`runs/17DEC/`) are not inside it; without them the first check still works, it just has nothing to compare against yet.
 3. **Open the `AutoZone-RA` folder in VS Code** and open Copilot Chat in **Agent** mode.
 4. **Check that it works.** Ask Copilot:
    > Run the self-test of the autozone-ra-upload skill.
