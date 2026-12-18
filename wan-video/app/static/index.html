@@ -1626,6 +1626,29 @@
 
 <script>
 const $ = (s) => document.querySelector(s);
+
+/* Every `await r.json()` on this page goes through this. A reply that is not
+   JSON - a crash page, a proxy, a server that went away mid-request - used to
+   surface as "Unexpected token 'I'… is not valid JSON", and FastAPI's own
+   validation errors (a list of objects) as "[object Object]". The server now
+   always answers {"detail": "<a sentence>"}; this covers whatever is left. */
+if (typeof Response !== 'undefined' && !Response.prototype.__wanJson) {
+  Response.prototype.__wanJson = true;
+  Response.prototype.json = async function () {
+    const text = await this.text();
+    let data;
+    try { data = text ? JSON.parse(text) : {}; }
+    catch {
+      const said = text.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160);
+      if (!this.ok) return { detail: `伺服器回了錯誤（${this.status}）${said ? '：' + said : ''}` };
+      throw new Error(`伺服器回的資料看不懂（${this.status}）${said ? '：' + said : ''}`);
+    }
+    if (data && Array.isArray(data.detail)) {
+      data.detail = data.detail.map((e) => (e && e.msg) ? `${(e.loc || []).slice(-1)[0] || ''} ${e.msg}`.trim() : String(e)).join('；');
+    }
+    return data;
+  };
+}
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const gb = (b) => !b ? '0' : b >= 1e9 ? (b/1e9).toFixed(1)+'GB' : b >= 1e6 ? (b/1e6).toFixed(0)+'MB' : (b/1e3).toFixed(0)+'KB';
 const dur = (s) => s == null ? '' : s < 90 ? Math.round(s)+' 秒' : s < 5400 ? Math.round(s/60)+' 分' : (s/3600).toFixed(1)+' 小時';

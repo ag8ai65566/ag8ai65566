@@ -1087,6 +1087,7 @@ async def test_client() -> None:
             check(False, "execution_error raises")
         except ComfyError as exc:
             check("CUDA out of memory" in str(exc), f"error surfaces the real message ({exc})")
+            check("顯存" in str(exc), "…after saying, in Chinese, what it means")
     finally:
         await runner.cleanup()
 
@@ -7501,7 +7502,9 @@ def test_ui_smoke() -> None:
     want = {str(w): charpacks.weighted("artist:x", w) for w in (1, 1.05, 1.2, 1.35, 1.6)}
     done = subprocess.run(
         [node, str(ROOT / "tests" / "ui_smoke.js"), json.dumps(want)],
-        capture_output=True, text=True, timeout=120, cwd=str(ROOT),
+        # node writes UTF-8. Decoding it as Windows' cp1252 failed on the first
+        # Chinese line, and the reader thread left stdout as None.
+        capture_output=True, encoding="utf-8", errors="replace", timeout=120, cwd=str(ROOT),
     )
     out = (done.stdout + done.stderr).strip()
     for line in out.splitlines():
@@ -10815,6 +10818,186 @@ async def test_nothing_is_lost() -> None:
         server.worker = real_worker
 
 
+async def test_errors_say_what_happened() -> None:
+    """Four ways a failure reached the user as the wrong words, or none.
+
+    4. Closing the app marked a job ComfyUI was still rendering as failed.
+    5. A full disk was reported as "ComfyUI is still at it", and the result
+       was downloaded again, whole, every 15 seconds.
+    6. ComfyUI's own English went straight to the card - the out-of-memory
+       error included, the most common failure on a 10GB card.
+    7. A crash came back as plain text, shown as a JSON parse error.
+    """
+    import errno
+    import shutil
+    from collections import namedtuple
+
+    import comfy_client
+    import library
+    import server
+    from fastapi import Body
+    from fastapi.testclient import TestClient
+
+    section("errors say what happened")
+
+    # -- 4. a restart keeps what ComfyUI is still doing ----------------------
+    root = TMP / "restart"
+    shutil.rmtree(root, ignore_errors=True)
+    root.mkdir(parents=True)
+    lib = library.Library(root)
+    lib.add(library.Record(id="sent", model_id="wan22-14b-q4", prompt="", status="running",
+                           prompt_id="pid-1"))
+    lib.add(library.Record(id="unsent", model_id="wan22-14b-q4", prompt="", status="running"))
+    lib.add(library.Record(id="waiting", model_id="wan22-14b-q4", prompt="", status="queued"))
+    again = library.Library(root)
+    again.load()
+    sent = again.get("sent")
+    check(sent.status == "detached" and "不用重按" in sent.message,
+          f"a job ComfyUI had accepted is waited for after a restart ({sent.status})")
+    check(again.get("unsent").status == "error" and again.get("waiting").status == "error",
+          "…one it never got is still reported as not run")
+
+    # -- 6. ComfyUI's words, translated --------------------------------------
+    oom = comfy_client.humanize("KSamplerAdvanced", "torch.OutOfMemoryError",
+                                "Allocation on device")
+    check("顯存" in oom and "GGUF" in oom and "Allocation on device" in oom,
+          f"out of memory says what to change, and keeps the original ({oom[:24]})")
+    check("分頁檔" in comfy_client.humanize("UNETLoader", "OSError",
+                                            "The paging file is too small (os error 1455)"),
+          "Windows' paging-file error is named as such")
+    check(comfy_client.humanize(message="execution interrupted") == "已中斷。",
+          "an interrupt is just that")
+    history = {"status_str": "error", "messages": [
+        ["execution_start", {"prompt_id": "p"}],
+        ["execution_error", {"node_type": "VAEDecode", "exception_type": "torch.OutOfMemoryError",
+                             "exception_message": "CUDA out of memory. Tried to allocate 2.00 GiB"}]]}
+    told = comfy_client.humanize_history(history)
+    check("顯存" in told and "VAEDecode" in told,
+          f"a failure read back from the history is translated too ({told[:20]})")
+    rejected = json.dumps({"error": {"type": "prompt_outputs_failed_validation",
+                                     "message": "Prompt outputs failed validation"},
+                           "node_errors": {"3": {"class_type": "UnetLoaderGGUF", "errors": [
+                               {"type": "value_not_in_list", "message": "Value not in list",
+                                "details": "unet_name: 'w.gguf' not in []",
+                                "extra_info": {"input_name": "unet_name",
+                                               "received_value": "w.gguf"}}]}}})
+    said = comfy_client.humanize_rejection(400, rejected)
+    check("找不到「w.gguf」" in said and "「模型」分頁" in said,
+          f"a missing model file is named, with where to get it ({said[:30]})")
+
+    # -- 5. disk full and a closed ComfyUI are told apart --------------------
+    check("硬碟空間不夠" in server._disk_trouble(OSError(errno.ENOSPC, "No space left on device")),
+          "a full disk is called a full disk")
+    check(server._disk_trouble(TimeoutError()) == ""
+          and server._disk_trouble(ConnectionRefusedError()) == "",
+          "…and a timeout or a refused connection is not")
+    check("連不上 ComfyUI" in server._comfy_gone(ConnectionRefusedError()),
+          "a refused connection says ComfyUI is not answering")
+
+    class Stub:
+        def __init__(self):
+            self.collects = 0
+            self.fail = None
+
+        async def collect(self, prompt_id):
+            self.collects += 1
+            if self.fail:
+                raise self.fail
+            return [comfy_client.OutputFile("x.mp4", "", "output")]
+
+        async def pending(self, prompt_id):
+            return False
+
+    stub = Stub()
+    record = library.Record(id="far", model_id="wan22-14b-q4", prompt="", status="detached",
+                            prompt_id="pid-2")
+    Usage = namedtuple("Usage", "total used free")
+    real_usage, real_store = server.shutil.disk_usage, server._store_outputs
+    stored = []
+
+    async def store_ok(rec, files):
+        stored.append(rec.id)
+        rec.outputs = ["far.mp4"]
+        rec.output = "far.mp4"
+
+    bound = server._job_comfy.set(stub)
+    try:
+        server.shutil.disk_usage = lambda _p: Usage(1, 1, 10 * 1024 * 1024)
+        await server._reattach_one(record)
+        check(record.status == "detached" and "硬碟空間不夠" in record.message,
+              f"a nearly full disk is said before downloading anything ({record.message[:12]})")
+        check(not stored, "…and nothing was downloaded")
+        before = stub.collects
+        await server._reattach_one(record)
+        check(stub.collects == before, "the next 15-second round waits instead of asking again")
+
+        record._retry_at = 0
+        server.shutil.disk_usage = real_usage
+
+        async def store_full(rec, files):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        server._store_outputs = store_full
+        await server._reattach_one(record)
+        check("硬碟空間不夠" in record.message and record._retries == 2,
+              f"a write that fails for space says so, and backs off further ({record._retries})")
+        check(record._retry_at - time.time() > 50, "…waiting longer each time")
+
+        record._retry_at = 0
+        stub.fail = ConnectionRefusedError()
+        await server._reattach_one(record)
+        check("連不上 ComfyUI" in record.message, "a ComfyUI that is gone is named as gone")
+
+        record._retry_at = 0
+        stub.fail = None
+        server._store_outputs = store_ok
+        await server._reattach_one(record)
+        check(record.status == "done" and stored == ["far"],
+              f"once there is room, the result is collected ({record.status})")
+    finally:
+        server._job_comfy.reset(bound)
+        server.shutil.disk_usage, server._store_outputs = real_usage, real_store
+
+    # -- 7. every error leaves as a sentence ---------------------------------
+    @server.app.post("/api/__errcheck/value")
+    async def _value(payload: dict = Body(...)):
+        return {"n": int(payload["n"])}
+
+    @server.app.get("/api/__errcheck/crash")
+    async def _crash():
+        raise RuntimeError("kaboom")
+
+    @server.app.get("/api/__errcheck/need")
+    async def _need(count: int):
+        return {"count": count}
+
+    try:
+        web_client = TestClient(server.app, base_url="http://127.0.0.1:8000",
+                                raise_server_exceptions=False)
+        r = web_client.post("/api/__errcheck/value", json={"n": "abc"})
+        check(r.status_code == 400 and "這個要求處理不了" in r.json()["detail"],
+              f"a value that is not a number is a 400 with a sentence ({r.status_code})")
+        r = web_client.get("/api/__errcheck/need?count=many")
+        detail = r.json().get("detail")
+        check(r.status_code == 422 and isinstance(detail, str) and "「count」要是整數" in detail,
+              f"FastAPI's own validation error is a sentence, not a list ({detail!r:.60})")
+        r = web_client.post("/api/__errcheck/value", content=b"{not json",
+                            headers={"Content-Type": "application/json"})
+        check(r.status_code == 422 and "不是正確的 JSON" in r.json()["detail"],
+              "…and so is a body that is not JSON")
+        r = web_client.get("/api/__errcheck/crash")
+        check(r.status_code == 500 and "RuntimeError: kaboom" in r.json()["detail"],
+              f"a crash is JSON with what happened, not plain text ({r.text[:60]})")
+    finally:
+        server.app.router.routes[:] = [route for route in server.app.router.routes
+                                       if not getattr(route, "path", "").startswith("/api/__errcheck")]
+
+    page = (ROOT / "app" / "static" / "index.html").read_text(encoding="utf-8")
+    check("Response.prototype.json = async function" in page
+          and "伺服器回了錯誤" in page,
+          "the page turns a reply that is not JSON into a sentence too")
+
+
 async def test_manga_read() -> None:
     """漫畫轉分鏡: comic pages in, a drama project with one shot per panel out.
 
@@ -12230,6 +12413,7 @@ async def main() -> int:
     await test_reattach()
     await test_manga_read()
     await test_nothing_is_lost()
+    await test_errors_say_what_happened()
     await test_cloud()
     await test_reverse()
     await test_new_image_families()

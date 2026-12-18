@@ -136,6 +136,15 @@ const sandbox = {
 };
 sandbox.window.document = document;
 sandbox.globalThis = sandbox;
+// Just enough of fetch's Response for the page's `json()` wrapper to replace.
+function FakeResponse(body, status) {
+  this._body = body;
+  this.status = status || 200;
+  this.ok = this.status < 400;
+}
+FakeResponse.prototype.text = async function () { return this._body; };
+FakeResponse.prototype.json = async function () { return JSON.parse(this._body); };
+sandbox.Response = FakeResponse;
 
 const script = html.match(/<script>([\s\S]*)<\/script>/)[1];
 const context = vm.createContext(sandbox);
@@ -363,7 +372,20 @@ check((ready.match(/Wan 2\.2 I2V 14B/g) || []).length === 1,
 check(ready.includes('看圖分析模型：還沒裝') && ready.includes('data-hgo="mdl"'),
       '…and a missing model comes with a button to go and get it');
 check(!ready.includes('TTS'), '…a voice bundle is not counted as a video model');
-setImmediate(() => {
+setImmediate(async () => {
   check(!run('__homeErr'), `renderHome() runs without throwing (${run('__homeErr') || 'clean'})`);
+
+  // A reply that is not JSON used to reach the user as a JSON parse error.
+  const crash = await run("new Response('Internal Server Error', 500).json()");
+  check(/伺服器回了錯誤（500）：Internal Server Error/.test(crash.detail || ''),
+        `a plain-text error page becomes a detail sentence (${JSON.stringify(crash)})`);
+  let thrown = '';
+  try { await run("new Response('<html>oops</html>', 200).json()"); } catch (e) { thrown = e.message; }
+  check(/伺服器回的資料看不懂（200）：oops/.test(thrown),
+        `a 200 that is not JSON throws a readable error (${thrown})`);
+  const listed = await run(`new Response(JSON.stringify({detail: [{loc: ['body', 'seconds'], msg: 'bad'}]}), 422).json()`);
+  check(listed.detail === 'seconds bad', `a list-shaped detail is flattened (${listed.detail})`);
+  const fine = await run(`new Response('{"a": 1}', 200).json()`);
+  check(fine.a === 1, 'and ordinary JSON is untouched');
   report();
 });

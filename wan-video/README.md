@@ -1090,12 +1090,14 @@ docker compose run --rm app python check.py     # Docker
 
 | 症狀 | 原因 |
 | --- | --- |
-| `CUDA out of memory` | 先看 `COMFY_ARGS` 有沒有 `--novram`、`--highvram`、`--gpu-only`，有就拿掉（它們會關掉自動顯存管理）；再關掉其他吃顯卡的程式，或降解析度 / 減長度 / 換小模型。ComfyUI 比 0.16 舊的話才加 `--lowvram` |
+| 「顯存不夠用了」（`CUDA out of memory`） | 先看 `COMFY_ARGS` 有沒有 `--novram`、`--highvram`、`--gpu-only`，有就拿掉（它們會關掉自動顯存管理）；再關掉其他吃顯卡的程式，或降解析度 / 減長度 / 換小模型。ComfyUI 比 0.16 舊的話才加 `--lowvram` |
 | 想用大模型但顯存不夠 | **可以用**，什麼都不用加，會慢但跑得動。模型分頁會告訴你要不要改設定 |
 | CivitAI 下載失敗 401 | 沒設 `CIVITAI_API_KEY`。搜尋不用 key，下載要 |
 | 某模型下拉選單裡是灰的 / 標 `·` | 還沒下載完 —— 去「模型管理」 |
-| `'xxx' is not a valid unet_name` | 檔案缺了或名字不符。「模型管理」按「重新檢查／補齊」 |
-| `ComfyUI has no node type 'UnetLoaderGGUF'` | ComfyUI-GGUF 沒裝好，重跑安裝腳本 |
+| 「ComfyUI 找不到『xxx』」 | 檔案缺了或名字不符。「模型管理」按「重新檢查／補齊」 |
+| 「ComfyUI 沒有『UnetLoaderGGUF』這種節點」 | ComfyUI-GGUF 沒裝好，重跑安裝腳本 |
+| 卡片寫「app 重開了，ComfyUI 那邊可能還在跑」 | 不用重按，做完會自己出現 |
+| 卡片寫「硬碟空間不夠，存不下成品」 | 不用重新生成；清出空間後會自己再去抓 |
 | 網頁說「ComfyUI 還沒就緒」 | 第一次載模型要一兩分鐘。更久就看黑視窗裡的紅字 |
 | 動作很小、幾乎靜止 | 指令太抽象；把動作和鏡頭講明確。或關掉 4 步加速 |
 | 畫面糊掉、顏色壞掉 | LoRA 強度太高或疊太多支，降到 0.6～0.8 |

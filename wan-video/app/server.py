@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import errno
 import inspect as pyinspect  # `inspect` is an endpoint below
 import io
 import json
@@ -77,6 +78,7 @@ import comfyboot
 from comfy_client import ComfyClient, ComfyError
 import fastapi.params
 from fastapi import Body, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps
@@ -93,6 +95,54 @@ async def _not_enough_space(_request, exc: downloader.NotEnoughSpace) -> JSONRes
     # Every download button goes through the manager, so one handler covers
     # them all, with the same sentence the page already shows for errors.
     return JSONResponse({"detail": str(exc)}, status_code=400)
+
+
+# Every error leaves this app as {"detail": "<a sentence>"}, because that is
+# the one shape the page knows how to show. Without these, a crash went out as
+# the plain text "Internal Server Error" - which the page fed to JSON.parse and
+# showed as "Unexpected token 'I'… is not valid JSON" - and FastAPI's own
+# validation error went out as a list of objects, shown as "[object Object]".
+_INVALID = {
+    "missing": "沒有填", "int_parsing": "要是整數", "int_type": "要是整數",
+    "float_parsing": "要是數字", "float_type": "要是數字", "bool_parsing": "要是「是」或「否」",
+    "string_type": "要是文字", "json_invalid": "不是正確的 JSON", "dict_type": "格式不對",
+    "list_type": "要是一串值",
+}
+
+
+def _short(text: object, limit: int = 200) -> str:
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+@app.exception_handler(RequestValidationError)
+async def _invalid_request(_request, exc: RequestValidationError) -> JSONResponse:
+    problems = []
+    for err in exc.errors()[:4]:
+        where = ".".join(str(p) for p in err.get("loc") or ()
+                         if p not in ("body", "query", "path", "form", "header")) or "送出的資料"
+        problems.append(f"「{where}」{_INVALID.get(err.get('type'), _short(err.get('msg'), 80))}")
+    return JSONResponse({"detail": "送出的資料有問題：" + "；".join(problems)}, status_code=422)
+
+
+@app.exception_handler(ValueError)
+async def _bad_value(_request, exc: ValueError) -> JSONResponse:
+    # Mostly `int(payload.get(...))` on a value that is not a number. Printed
+    # too, since this handler stops it reaching the server log on its own.
+    traceback.print_exception(exc)
+    return JSONResponse({"detail": f"這個要求處理不了（多半是某一欄的值不對）：{_short(exc)}"},
+                        status_code=400)
+
+
+@app.exception_handler(Exception)
+async def _crashed(_request, exc: Exception) -> JSONResponse:
+    # Starlette still logs the traceback after this answer goes out.
+    return JSONResponse(
+        {"detail": f"這個 app 出錯了（{type(exc).__name__}: {_short(exc)}）。再試一次；"
+                   "一直發生的話，把這段文字貼給幫你維護的人。"},
+        status_code=500)
+
+
 client = ComfyClient(config.COMFY_URL)
 # The rented GPU, if the user has one. Its ComfyUI is a second address; which
 # one a job uses is decided when the job is submitted and stored on the job, so
@@ -266,7 +316,10 @@ async def worker() -> None:
             # with nothing here left to collect it.
             if record.prompt_id:
                 record.status = "detached"
+                # "ComfyUI is still at it" was said for every failure, a full
+                # disk and a closed ComfyUI included. Say which it is.
                 record.message = (
+                    _disk_trouble(exc) or _comfy_gone(exc) or
                     "這個 app 等不下去了，但 ComfyUI 那邊還在跑（或已經跑完）。"
                     "沒有取消，也不用重按 —— 跑完會自己出現。")
                 traceback.print_exc()
@@ -501,6 +554,41 @@ async def provision(record: library.Record, graph: dict) -> None:
         record.message = "模型已放上雲端機，開始生成…"
 
 
+# Below this much free space a detached job's result is not even downloaded:
+# it would only fail to be written, and it used to be downloaded again, whole,
+# every 15 seconds for as long as the disk stayed full.
+LOW_DISK = 300 * 1024 * 1024
+
+
+def _disk_trouble(exc: BaseException) -> str:
+    """What to tell the user if `exc` is this computer's disk refusing a write."""
+    # aiohttp's ClientOSError is an OSError too, but it is the network talking.
+    if isinstance(exc, aiohttp.ClientError) or not isinstance(exc, OSError):
+        return ""
+    if exc.errno == errno.ENOSPC or getattr(exc, "winerror", None) in (39, 112):
+        return (f"硬碟空間不夠，存不下成品（{config.OUTPUT_DIR} 所在的磁碟）。"
+                "ComfyUI 那邊已經做好了，不用重新生成 —— 清出空間後這裡會自己再去抓。")
+    if isinstance(exc, PermissionError):
+        return "成品寫不進輸出資料夾（被別的程式鎖住，或沒有權限）。等一下會自己再試。"
+    return ""
+
+
+def _comfy_gone(exc: BaseException) -> str:
+    """What to tell the user if `exc` means ComfyUI stopped answering at all."""
+    if isinstance(exc, (aiohttp.ClientConnectorError, ConnectionRefusedError,
+                        aiohttp.ServerDisconnectedError)):
+        return ("連不上 ComfyUI 了 —— 它可能被關掉，或忙到不回應。如果只是忙，跑完會自己出現；"
+                "如果它被關掉了，重開 ComfyUI 之後這裡會說要不要重新生成。")
+    return ""
+
+
+def _retry_later(record: library.Record) -> None:
+    """Wait longer before each new try: 30 s, 1, 2, 4… up to 15 minutes."""
+    tries = int(getattr(record, "_retries", 0) or 0) + 1
+    record._retries = tries
+    record._retry_at = time.time() + min(15 * 2 ** tries, 900)
+
+
 async def reattach() -> int:
     """Collect jobs ComfyUI finished while this app was not listening.
 
@@ -541,13 +629,17 @@ async def reattach() -> int:
 
 async def _reattach_one(record: library.Record) -> None:
     """One detached job: collect it, report it gone, or leave it for later."""
+    if time.time() < float(getattr(record, "_retry_at", 0) or 0):
+        return
     try:
         files = await comfy().collect(record.prompt_id)
     except ComfyError as exc:
         record.status, record.message = "error", str(exc)
         record.finished = time.time()
         return
-    except Exception:  # noqa: BLE001 - ComfyUI down again; try later
+    except Exception as exc:  # noqa: BLE001 - ComfyUI down again; try later
+        if gone := _comfy_gone(exc):
+            record.message = gone
         return
     if not files:
         try:
@@ -564,9 +656,18 @@ async def _reattach_one(record: library.Record) -> None:
             pass
         return
     try:
+        free = shutil.disk_usage(config.OUTPUT_DIR).free
+    except OSError:
+        free = LOW_DISK
+    if free < LOW_DISK:
+        record.message = _disk_trouble(OSError(errno.ENOSPC, "No space left on device"))
+        _retry_later(record)
+        return
+    try:
         await _store_outputs(record, files)
     except Exception as exc:  # noqa: BLE001 - keep it detached and retry
-        record.message = f"抓結果的時候失敗了，會再試：{exc}"
+        record.message = _disk_trouble(exc) or f"抓結果的時候失敗了，會再試：{exc}"
+        _retry_later(record)
         return
     record.status, record.message = "done", ""
     record._progress = 1.0

@@ -883,11 +883,15 @@ WanGP 的 Configuration > Deepy / Prompt Enhancer 可以改選 **Bonsai 2.5**（
 
 | 狀況 | 怎麼辦 |
 | --- | --- |
-| `CUDA out of memory` | 先看設定分頁的「ComfyUI 啟動參數」：有 `--novram`、`--highvram`、`--gpu-only` 就拿掉，重開 ComfyUI。再關掉其他用顯卡的程式（例如 Blender、遊戲），或降解析度、縮短長度、換小模型 |
+| 「顯示卡的記憶體（顯存）不夠用了」（原文 `CUDA out of memory`／`Allocation on device`） | 先看設定分頁的「ComfyUI 啟動參數」：有 `--novram`、`--highvram`、`--gpu-only` 就拿掉，重開 ComfyUI。再關掉其他用顯卡的程式（例如 Blender、遊戲），或降解析度、縮短長度、換小模型 |
 | 網頁說 ComfyUI 還沒開 | 按「幫我啟動 ComfyUI」；第一次載入要一兩分鐘 |
 | 選單裡模型標 `·` | 還沒下載，去模型分頁 |
 | CivitAI 下載 401 | 沒填 CivitAI API key |
 | LTX-2.5 下載 401 | 要在 Hugging Face 頁面按同意，**而且**填 HF token |
+| 「Windows 的虛擬記憶體（分頁檔）不夠」 | 大模型載入時系統記憶體不夠。把分頁檔調大（系統 → 進階系統設定 → 效能 → 虛擬記憶體），或改用 GGUF 量化版 |
+| 卡片寫「app 重開了，ComfyUI 那邊可能還在跑」 | 不用重按。只關掉 app 再開時，ComfyUI 會繼續把影片做完，做完會自己出現 |
+| 卡片寫「硬碟空間不夠，存不下成品」 | ComfyUI 已經做好了，不用重新生成。清出空間後，app 會自己再去抓（間隔會越拉越長，最久 15 分鐘一次） |
+| 「這個 app 出錯了（…）」 | 再試一次；一直發生的話，把括號裡的文字貼給幫你維護的人 |
 | 「硬碟空間不夠」、C 槽快滿 | 刪掉用不到的模型，或雙擊 `move-to-drive.bat` 把整個 app 資料夾搬到別的磁碟（模型不用重下，見 3.5） |
 | 「硬碟滿了，下載停在這裡」 | 清出空間後再按一次下載，會接著下載 |
 | 影片動作很小、幾乎不動 | 指令寫得更具體；或關掉「加速」 |

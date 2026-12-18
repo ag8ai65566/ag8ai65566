@@ -53,6 +53,81 @@ def explain(exc: BaseException, base_url: str = "") -> str:
     return f"{type(exc).__name__}: {exc}"
 
 
+MODEL_SUFFIXES = (".safetensors", ".gguf", ".ckpt", ".pt", ".pth", ".bin", ".onnx", ".sft")
+
+
+def _raw(text: str, limit: int = 300) -> str:
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def humanize(node_type: str = "", exception_type: str = "", message: str = "") -> str:
+    """ComfyUI's own failure, said in words a person can act on.
+
+    `KSamplerAdvanced: Allocation on device` was what a user saw for the most
+    common failure there is on a 10GB card. The English original stays at the
+    end in brackets: it is what to search for, and what to paste when asking.
+    """
+    raw = _raw(f"{node_type}: {message}" if node_type else message)
+    text = f"{exception_type} {message}".lower()
+    if ("outofmemory" in text.replace(" ", "") or "out of memory" in text
+            or "allocation on device" in text):
+        head = ("顯示卡的記憶體（顯存）不夠用了。可以：把解析度或秒數調小、改用量化版的模型"
+                "（例如 GGUF Q4）、或關掉其他用到顯示卡的程式，再試一次。")
+    elif "paging file" in text or "os error 1455" in text:
+        head = ("Windows 的虛擬記憶體（分頁檔）不夠，大模型載不進來。把分頁檔調大"
+                "（系統 → 進階系統設定 → 效能 → 虛擬記憶體），或改用比較小的模型。")
+    elif "defaultcpuallocator" in text or "not enough memory" in text:
+        head = "電腦的記憶體（RAM）不夠用了。關掉其他程式，或改用比較小的模型再試。"
+    elif "no space left" in text or "errno 28" in text:
+        head = "硬碟空間不夠，ComfyUI 存不下結果。清出一些空間後再試一次。"
+    elif "interrupt" in text:
+        head = "已中斷。"
+    elif "filenotfound" in text or "no such file" in text:
+        head = "ComfyUI 找不到它要讀的檔案（模型或圖片）。到「模型」分頁確認該下載的都下載了。"
+    else:
+        head = f"ComfyUI 在「{node_type or '某個步驟'}」這一步出錯了。"
+    return f"{head}（原文：{raw}）" if raw and head != "已中斷。" else head
+
+
+def humanize_history(status: dict) -> str:
+    """The same, from a finished job's history entry instead of the socket."""
+    for message in (status or {}).get("messages") or []:
+        if (isinstance(message, list) and len(message) == 2
+                and message[0] == "execution_error" and isinstance(message[1], dict)):
+            data = message[1]
+            return humanize(str(data.get("node_type") or ""), str(data.get("exception_type") or ""),
+                            str(data.get("exception_message") or ""))
+        if isinstance(message, list) and message and message[0] == "execution_interrupted":
+            return humanize(message="execution interrupted")
+    return humanize(message=f"execution failed: {json.dumps(status)[:300]}")
+
+
+def humanize_rejection(status: int, body: str) -> str:
+    """ComfyUI refusing a graph outright (HTTP 400), usually over a missing file."""
+    try:
+        data = json.loads(body)
+    except ValueError:
+        data = {}
+    lines = []
+    for node in ((data or {}).get("node_errors") or {}).values():
+        cls = str((node or {}).get("class_type") or "")
+        for err in (node or {}).get("errors") or []:
+            extra = err.get("extra_info") or {}
+            name, value = str(extra.get("input_name") or ""), str(extra.get("received_value") or "")
+            if err.get("type") == "value_not_in_list" and value.lower().endswith(MODEL_SUFFIXES):
+                lines.append(f"ComfyUI 找不到「{value}」（{cls} 的 {name}）。"
+                             "到「模型」分頁下載，或確認檔案放在對的資料夾。")
+            elif err.get("type") == "value_not_in_list":
+                lines.append(f"「{value}」不是 {cls} 的 {name} 能用的值。")
+            else:
+                lines.append(f"{cls}：{err.get('message') or err.get('type')}"
+                             + (f"（{_raw(err.get('details'), 120)}）" if err.get("details") else ""))
+    head = "ComfyUI 不接受這個工作：" + ("；".join(dict.fromkeys(lines)) if lines else
+                                       str(((data or {}).get("error") or {}).get("message") or "格式不對"))
+    return f"{head}（原文 {status}：{_raw(body)}）"
+
+
 # Combo inputs whose choices are a live directory listing rather than a fixed
 # set. /object_info is cached, so a file we uploaded seconds ago will not appear
 # in it - checking those values would reject every freshly uploaded image.
@@ -262,8 +337,8 @@ class ComfyClient:
             if schema is None:
                 issues.append(Issue(
                     "no-node", str(node_id), cls,
-                    text=f"node {node_id}: ComfyUI has no node type '{cls}' "
-                         "(missing custom node package?)"))
+                    text=f"ComfyUI 沒有「{cls}」這種節點（第 {node_id} 個）—— "
+                         "多半是少裝了一個擴充套件，或 ComfyUI 版本太舊。"))
                 continue
 
             spec = schema.get("input", {})
@@ -280,11 +355,13 @@ class ComfyClient:
             for missing in set(required) - given - heads:
                 issues.append(Issue(
                     "missing-input", str(node_id), cls, missing,
-                    text=f"node {node_id} ({cls}): missing input '{missing}'"))
+                    text=f"第 {node_id} 個節點（{cls}）少了「{missing}」這個輸入 —— "
+                         "這個 app 和 ComfyUI 的版本對不上，兩邊都更新一下。"))
             for unknown in {k for k in given if k.split(".", 1)[0] not in known}:
                 issues.append(Issue(
                     "unexpected-input", str(node_id), cls, unknown,
-                    text=f"node {node_id} ({cls}): unexpected input '{unknown}'"))
+                    text=f"第 {node_id} 個節點（{cls}）不認得「{unknown}」這個輸入 —— "
+                         "這個 app 和 ComfyUI 的版本對不上，兩邊都更新一下。"))
 
             # For combo inputs, check the literal value is one of the choices.
             for name, value in node["inputs"].items():
@@ -303,14 +380,18 @@ class ComfyClient:
                     # input has no files at all, so nothing could be valid.
                     issues.append(Issue(
                         "no-files", str(node_id), cls, name, str(value),
-                        text=f"node {node_id} ({cls}): ComfyUI has no files to offer for "
-                             f"'{name}' — '{value}' is not installed (empty model folder)"))
+                        text=f"ComfyUI 找不到「{value}」（{cls} 的 {name}）：那個模型資料夾"
+                             "是空的。到「模型」分頁下載。"))
                 elif value not in choices:
-                    shown = ", ".join(str(c) for c in choices[:8])
+                    shown = "、".join(str(c) for c in choices[:8])
+                    more = " …" if len(choices) > 8 else ""
+                    is_file = str(value).lower().endswith(MODEL_SUFFIXES)
                     issues.append(Issue(
                         "bad-choice", str(node_id), cls, name, str(value),
-                        text=f"node {node_id} ({cls}): '{value}' is not a valid {name}. "
-                             f"Available: {shown}{' ...' if len(choices) > 8 else ''}"))
+                        text=(f"ComfyUI 找不到「{value}」（{cls} 的 {name}）。到「模型」分頁下載，"
+                              f"或確認檔案放在對的資料夾。它現在有：{shown}{more}")
+                        if is_file else
+                        f"「{value}」不是 {cls} 的 {name} 能用的值。可以用的有：{shown}{more}"))
 
         return issues
 
@@ -339,7 +420,7 @@ class ComfyClient:
             async with s.post(f"{self.base}/prompt", json=payload, timeout=120) as r:
                 text = await r.text()
                 if r.status != 200:
-                    raise ComfyError(f"ComfyUI rejected the graph ({r.status}): {text}")
+                    raise ComfyError(humanize_rejection(r.status, text))
                 return json.loads(text)["prompt_id"]
 
     async def run(self, graph: dict, on_progress=None, on_queued=None,
@@ -440,11 +521,11 @@ class ComfyClient:
                 if on_node:
                     on_node(str(data["node"]))
             elif kind == "execution_error":
-                raise ComfyError(
-                    f"{data.get('node_type')}: {data.get('exception_message')}"
-                )
+                raise ComfyError(humanize(str(data.get("node_type") or ""),
+                                         str(data.get("exception_type") or ""),
+                                         str(data.get("exception_message") or "")))
             elif kind == "execution_interrupted":
-                raise ComfyError("execution interrupted")
+                raise ComfyError(humanize(message="execution interrupted"))
             elif kind == "executing" and data.get("node") is None:
                 return True  # this prompt is done
         return False
@@ -493,7 +574,7 @@ class ComfyClient:
         entry = history.get(prompt_id) or {}
         status = entry.get("status", {})
         if status.get("status_str") == "error":
-            raise ComfyError(f"execution failed: {json.dumps(status)[:500]}")
+            raise ComfyError(humanize_history(status))
         # `missing_ok` is for reattaching to a job this app stopped watching:
         # not in the history yet means still queued or running, which is a
         # "check again later", not a failure.
@@ -532,7 +613,7 @@ class ComfyClient:
                 history = await r.json()
         entry = history.get(prompt_id) or {}
         if (entry.get("status") or {}).get("status_str") == "error":
-            raise ComfyError(f"execution failed: {json.dumps(entry['status'])[:500]}")
+            raise ComfyError(humanize_history(entry["status"]))
         out: list[str] = []
         for node_output in (entry.get("outputs") or {}).values():
             for item in node_output.get("text") or []:

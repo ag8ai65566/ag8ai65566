@@ -112,8 +112,18 @@ class Library:
                 if not record.outputs:
                     continue
                 record.output = record.outputs[0]
+            elif record.status == "running" and record.prompt_id:
+                # ComfyUI had accepted it. Closing this app does not stop
+                # ComfyUI - the launcher even reuses one that is still running
+                # - so the render may well finish without us. Calling it a
+                # failure left the file in ComfyUI's output folder and told the
+                # user to render again. Detached jobs are what the reattacher
+                # collects, or reports gone if ComfyUI no longer knows them.
+                record.status = "detached"
+                record.message = ("app 重開了。ComfyUI 那邊可能還在跑這個工作（或已經跑完）——"
+                                  "不用重按，跑完會自己出現；如果 ComfyUI 也重開過，這裡會說要重新生成。")
             elif record.status in ("queued", "running"):
-                # Interrupted by a restart; nothing is running now.
+                # Interrupted by a restart before ComfyUI ever had it.
                 record.status = "error"
                 record.message = "app 重啟，這個工作沒跑完"
             self.records[record.id] = record
