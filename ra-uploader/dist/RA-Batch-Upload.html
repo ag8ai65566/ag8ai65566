@@ -528,6 +528,14 @@ var o=[];var l=Array.isArray(e);for(f=n.s.c;f<=n.e.c;++f)s[f]=ya(f);for(var c=n.
       if (milestone.code === 'RD' && columns.emptyTime != null) {
         var tc = row.cells[columns.emptyTime];
         if (tc && tc.kind === 'time') time = C.fmtTime(tc.fraction);
+        /* LP sometimes types the time as a decimal number: 16.26 = 16:26 */
+        else if (tc && (tc.kind === 'number' || tc.kind === 'text')) {
+          var hm = /^(\d{1,2})\.(\d{1,2})$/.exec(String(tc.kind === 'number' ? tc.value : tc.raw).trim());
+          if (hm && +hm[1] <= 23) {
+            var mins = Math.round((parseFloat(hm[0]) - +hm[1]) * 100);
+            if (mins >= 0 && mins <= 59) time = C.fmtTime((+hm[1] * 60 + mins) / 1440);
+          }
+        }
       }
 
       /* MBL prefix */
@@ -676,11 +684,30 @@ var o=[];var l=Array.isArray(e);for(f=n.s.c;f<=n.e.c;++f)s[f]=ya(f);for(var c=n.
        depends on this machine's timezone */
     var wb = XLSX.read(data, { type: 'array', cellNF: true });
     if (!wb.SheetNames.length) return showError('這個檔案沒有工作表。');
-    var ws = wb.Sheets[wb.SheetNames[0]];
-    if (!ws || !ws['!ref']) return showError('第一個工作表是空的。');
-
-    var parsed = B.parseSheet(XLSX, ws);
-    var det = C.detectColumns(parsed.header);
+    /* LP sometimes leaves an old sheet first (Dec 2026: 'Hoja1' = stale data,
+       'OK' = current). Use the sheet with the most data rows that has the
+       CONTAINER and MBL columns, and say which ones were skipped. */
+    var best = null, others = [];
+    wb.SheetNames.forEach(function (name) {
+      var w = wb.Sheets[name];
+      if (!w || !w['!ref']) return;
+      var p = B.parseSheet(XLSX, w), d = C.detectColumns(p.header);
+      if (d.columns.container == null || d.columns.mbl == null) return;
+      var cand = { name: name, parsed: p, det: d };
+      if (!best || p.rows.length > best.parsed.rows.length) { if (best) others.push(best); best = cand; }
+      else others.push(cand);
+    });
+    if (!best) {
+      var first = wb.Sheets[wb.SheetNames[0]];
+      if (!first || !first['!ref']) return showError('第一個工作表是空的。');
+      best = { name: wb.SheetNames[0], parsed: B.parseSheet(XLSX, first) };
+      best.det = C.detectColumns(best.parsed.header);
+    }
+    var sheetName = best.name;
+    var parsed = best.parsed;
+    var det = best.det;
+    var skippedNote = others.length ? '<br>⚠ 這個檔案有多個工作表,已使用資料最多的「' + esc(sheetName) +
+      '」,略過:' + others.map(function (o) { return '「' + esc(o.name) + '」(' + o.parsed.rows.length + ' 列)'; }).join('、') : '';
 
     var required = ['mbl', 'container'];
     var lostRequired = required.filter(function (f) { return det.columns[f] == null; });
@@ -704,7 +731,7 @@ var o=[];var l=Array.isArray(e);for(f=n.s.c;f<=n.e.c;++f)s[f]=ya(f);for(var c=n.
 
     $('filemeta').hidden = false;
     $('filemeta').innerHTML = '已載入 <b>' + esc(file.name) + '</b> — 工作表 <b>' +
-      esc(wb.SheetNames[0]) + '</b>,' + parsed.rows.length + ' 筆資料列' +
+      esc(sheetName) + '</b>,' + parsed.rows.length + ' 筆資料列' + skippedNote +
       (lostDates.length ? '<br>沒有找到這些欄位,對應的 milestone 會停用:<b>' +
         lostDates.map(function (m) { return m.source; }).join(', ') + '</b>' : '');
 
@@ -1023,6 +1050,6 @@ var o=[];var l=Array.isArray(e);for(f=n.s.c;f<=n.e.c;++f)s[f]=ya(f);for(var c=n.
   }
 })();
 </script>
-<!-- built 2026-12-11 -->
+<!-- built 2026-12-18 -->
 </body>
 </html>

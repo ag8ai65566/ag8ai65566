@@ -1,0 +1,40 @@
+{
+  "_readme": "Fixes learned from RA upload errors and from the user's decisions. ra_pipeline.py applies them every run. Add a line whenever RA rejects something or the user decides how a case should be handled; keep the 'why' with the date.",
+
+  "container_rename": {
+    ", MRSU8352431": "MRSU8352431"
+  },
+
+  "mbl_override": {
+    "CAJU6569664": "CMDUCHN3843551"
+  },
+
+  "drop_containers": {
+    "CN9103029": "2026-12-11 RA: 'Container No not exists'. User: not a Topocean shipment, remove it from every file (MBL MAEU277343293)."
+  },
+
+  "drop_rows": [
+    {"container": "ONEU6452555", "mbl": "ONEYSH6AF2291900", "why": "2026-11-30 same container on two voyages; RA keeps one value per container, user keeps the November voyage ONEYNB6JJF725800"}
+  ],
+
+  "date_fix": [
+    {"container": "KOCU4168880", "field": "EMPTY RETURN DATE", "from": "11/05/2025", "to": "11/05/2026", "why": "2026-11-30 year typo: discharge 10/21/2026, LFD 11/10/2026"}
+  ],
+
+  "no_prefix": [
+    {"carrier": "PABV", "mbl_prefix": "SHCS", "why": "2026-08-25 RA rejected PABVSHCS... ('Container No ... is not exists'); RA stores these MBLs without the prefix"}
+  ],
+
+  "prefix_confirmed": [
+    {"carrier": "PABV", "mbl_prefix": "NGB", "why": "2026-08-25 PABVNGB... accepted by RA"},
+    {"carrier": "CMDU", "mbl_prefix": "CHN", "why": "2026-12-11 RA shows CMDUCHN3843551 for CAJU6569664"}
+  ],
+
+  "ra_confirmed_lfd": {
+    "MRKU3519668": "7/10/2026",
+    "TGBU7874765": "7/5/2026",
+    "TGHU5201860": "8/4/2026",
+    "MRSU6004695": "7/8/2026",
+    "CAAU9026685": "7/10/2026"
+  }
+}

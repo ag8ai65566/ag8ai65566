@@ -74,6 +74,14 @@
       if (milestone.code === 'RD' && columns.emptyTime != null) {
         var tc = row.cells[columns.emptyTime];
         if (tc && tc.kind === 'time') time = C.fmtTime(tc.fraction);
+        /* LP sometimes types the time as a decimal number: 16.26 = 16:26 */
+        else if (tc && (tc.kind === 'number' || tc.kind === 'text')) {
+          var hm = /^(\d{1,2})\.(\d{1,2})$/.exec(String(tc.kind === 'number' ? tc.value : tc.raw).trim());
+          if (hm && +hm[1] <= 23) {
+            var mins = Math.round((parseFloat(hm[0]) - +hm[1]) * 100);
+            if (mins >= 0 && mins <= 59) time = C.fmtTime((+hm[1] * 60 + mins) / 1440);
+          }
+        }
       }
 
       /* MBL prefix */

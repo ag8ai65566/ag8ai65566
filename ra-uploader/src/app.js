@@ -54,11 +54,30 @@
        depends on this machine's timezone */
     var wb = XLSX.read(data, { type: 'array', cellNF: true });
     if (!wb.SheetNames.length) return showError('這個檔案沒有工作表。');
-    var ws = wb.Sheets[wb.SheetNames[0]];
-    if (!ws || !ws['!ref']) return showError('第一個工作表是空的。');
-
-    var parsed = B.parseSheet(XLSX, ws);
-    var det = C.detectColumns(parsed.header);
+    /* LP sometimes leaves an old sheet first (Dec 2026: 'Hoja1' = stale data,
+       'OK' = current). Use the sheet with the most data rows that has the
+       CONTAINER and MBL columns, and say which ones were skipped. */
+    var best = null, others = [];
+    wb.SheetNames.forEach(function (name) {
+      var w = wb.Sheets[name];
+      if (!w || !w['!ref']) return;
+      var p = B.parseSheet(XLSX, w), d = C.detectColumns(p.header);
+      if (d.columns.container == null || d.columns.mbl == null) return;
+      var cand = { name: name, parsed: p, det: d };
+      if (!best || p.rows.length > best.parsed.rows.length) { if (best) others.push(best); best = cand; }
+      else others.push(cand);
+    });
+    if (!best) {
+      var first = wb.Sheets[wb.SheetNames[0]];
+      if (!first || !first['!ref']) return showError('第一個工作表是空的。');
+      best = { name: wb.SheetNames[0], parsed: B.parseSheet(XLSX, first) };
+      best.det = C.detectColumns(best.parsed.header);
+    }
+    var sheetName = best.name;
+    var parsed = best.parsed;
+    var det = best.det;
+    var skippedNote = others.length ? '<br>⚠ 這個檔案有多個工作表,已使用資料最多的「' + esc(sheetName) +
+      '」,略過:' + others.map(function (o) { return '「' + esc(o.name) + '」(' + o.parsed.rows.length + ' 列)'; }).join('、') : '';
 
     var required = ['mbl', 'container'];
     var lostRequired = required.filter(function (f) { return det.columns[f] == null; });
@@ -82,7 +101,7 @@
 
     $('filemeta').hidden = false;
     $('filemeta').innerHTML = '已載入 <b>' + esc(file.name) + '</b> — 工作表 <b>' +
-      esc(wb.SheetNames[0]) + '</b>,' + parsed.rows.length + ' 筆資料列' +
+      esc(sheetName) + '</b>,' + parsed.rows.length + ' 筆資料列' + skippedNote +
       (lostDates.length ? '<br>沒有找到這些欄位,對應的 milestone 會停用:<b>' +
         lostDates.map(function (m) { return m.source; }).join(', ') + '</b>' : '');
 
