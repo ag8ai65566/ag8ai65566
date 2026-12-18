@@ -2727,6 +2727,7 @@ async function renderSettings() {
     <h2 style="margin-top:0">設定（直接改，會寫進 <code>${esc(SETTINGS.file || '.env')}</code>）</h2>
     ${fields}
     <div id="cloudcard"></div>
+    <div id="selftestcard"></div>
     <h2 style="margin-top:16px">更新</h2>
     <div class="m">
       <div class="top">
@@ -2762,6 +2763,7 @@ async function renderSettings() {
     </div>`;
 
   renderCloud();
+  renderSelftest();
   $('#setbody').querySelectorAll('[data-set]').forEach((box) => {
     const input = box.querySelector('.v');
     const save = async (value) => {
@@ -2805,6 +2807,101 @@ async function renderSettings() {
     }
     e.target.disabled = false;
   };
+}
+
+/* ---------- 本機自我檢測 ----------
+   One small picture or one second of video per installed model, through the
+   normal generate path. Polls only while a run is going and this tab is open. */
+let SELFTEST_TIMER = null;
+const ST_ICON = { ok: '✅', error: '❌', skipped: '⏭', stopped: '⏹', pending: '·', running: '⏳' };
+const ST_WORD = { ok: '成功', error: '失敗', skipped: '沒測到', stopped: '停止', pending: '等待', running: '進行中' };
+
+async function renderSelftest() {
+  const box = $('#selftestcard');
+  if (!box) return;
+  clearTimeout(SELFTEST_TIMER);
+  let d;
+  try { d = await (await fetch('/api/selftest')).json(); } catch { return; }
+  const run = d.run, going = !!run && run.status === 'running';
+  const env = (run && run.env) || {};
+  const machine = [env.gpu, env.vram_gb ? `顯存 ${env.vram_gb}GB` : '', env.ram_gb ? `記憶體 ${env.ram_gb}GB` : '',
+                   env.comfy ? `ComfyUI ${env.comfy}` : '', env.torch ? `PyTorch ${env.torch}` : '',
+                   `COMFY_ARGS=${env.comfy_args || '（沒有）'}`].filter(Boolean).join(' · ');
+  const rows = (run ? run.cases : []).map((c) => `
+    <tr>
+      <td style="white-space:nowrap">${ST_ICON[c.status] || ''} ${ST_WORD[c.status] || esc(c.status)}</td>
+      <td style="white-space:nowrap">${c.kind === 'image' ? '圖' : '影片'}</td>
+      <td>${esc(c.label)}<div class="s">${esc(c.detail)}</div>
+        ${c.message && c.status !== 'ok' ? `<div class="s" style="${c.status === 'error' ? 'color:var(--err)' : ''}">${esc(c.message)}</div>` : ''}</td>
+      <td style="white-space:nowrap">${c.seconds ? dur(c.seconds) : ''}</td>
+      <td style="white-space:nowrap">${c.vram_peak_gb ? c.vram_peak_gb + 'GB' : ''}</td>
+      <td style="white-space:nowrap">${c.ram_peak_gb ? c.ram_peak_gb + 'GB' : ''}</td>
+      <td>${c.output ? `<a href="/outputs/${encodeURIComponent(c.output)}" target="_blank" rel="noopener">看結果</a>` : ''}</td>
+    </tr>`).join('');
+  const plan = (d.plan || []).map((p) =>
+    `<li>${p.kind === 'image' ? '圖' : '影片'}｜${esc(p.label)} <span class="s">${esc(p.detail)}</span></li>`).join('');
+  const failed = run ? run.cases.filter((c) => ['error', 'skipped', 'stopped'].includes(c.status)) : [];
+  box.innerHTML = `
+    <h2 style="margin-top:16px">本機自我檢測</h2>
+    <div class="m">
+      <div class="note">每個已經下載的模型，各生一張小圖或一秒影片，走的跟你平常按「生成」是同一條路。
+        記下<b>有沒有成功、花多久、顯存和記憶體最多用到多少</b>。先測圖片，再由輕到重測影片 ——
+        最重的放最後，萬一把 ComfyUI 撐爆，前面的結果也已經有了。
+        每一項開始前會先把上一個模型卸掉，所以時間包含載入模型（跟第一次用時一樣）。
+        產生的圖和影片會出現在素材庫，不要的可以刪。</div>
+      ${d.target === 'cloud' ? '<div class="banner" style="margin-top:8px">自我檢測只測這台電腦。先把頁首的「在哪裡跑」切回本機。</div>' : ''}
+      <div class="row" style="gap:10px;margin-top:10px;flex-wrap:wrap;align-items:center">
+        <label class="chk"><input type="checkbox" id="stimg" ${P.get('st.img', true) ? 'checked' : ''}> 圖片</label>
+        <label class="chk"><input type="checkbox" id="stvid" ${P.get('st.vid', true) ? 'checked' : ''}> 影片</label>
+        ${going ? '<button class="ghost" id="ststop">停止</button>'
+                : '<button class="go" id="stgo">開始檢測</button>'}
+        ${!going && failed.length ? `<button class="ghost" id="stretry">只重測沒過的（${failed.length} 個）</button>` : ''}
+        ${run && !going ? '<button class="ghost tiny" id="stcopy">複製報告</button>' : ''}
+        <span class="s" id="stmsg">${run ? esc(run.message || '') : ''}</span>
+      </div>
+      ${run ? `<div class="s" style="margin-top:8px">${esc(machine)}</div>
+        <div style="overflow-x:auto;margin-top:6px"><table class="shots">
+          <tr><th>結果</th><th>種類</th><th>模型</th><th>耗時</th><th>顯存最多</th><th>記憶體最多</th><th></th></tr>
+          ${rows}</table></div>
+        <div class="note">「顯存／記憶體最多」是每秒向 ComfyUI 問一次、整張卡和整台電腦（含其他程式）用到的最高值，
+          不是這個模型自己需要多少；很短的高峰可能沒取樣到。</div>`
+        : `<div class="s" style="margin-top:8px">按下去會測這些：</div><ul class="s" style="margin:4px 0 0 18px;padding:0">${plan || '<li>還沒有下載任何模型</li>'}</ul>`}
+    </div>`;
+
+  const start = async (body) => {
+    $('#stmsg').textContent = '開始中…';
+    try {
+      const r = await fetch('/api/selftest', { method: 'POST', headers: {'Content-Type': 'application/json'},
+                                               body: JSON.stringify(body) });
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.detail || r.statusText);
+    } catch (e) {
+      $('#stmsg').innerHTML = `<span style="color:var(--err)">${bold(e.message).replace(/\n/g, '<br>')}</span>`;
+      return;
+    }
+    renderSelftest();
+  };
+  $('#stimg').onchange = (e) => P.set('st.img', e.target.checked);
+  $('#stvid').onchange = (e) => P.set('st.vid', e.target.checked);
+  if ($('#stgo')) $('#stgo').onclick = () => {
+    const kinds = [$('#stimg').checked && 'image', $('#stvid').checked && 'video'].filter(Boolean);
+    if (!kinds.length) { $('#stmsg').textContent = '圖片和影片至少勾一個'; return; }
+    start({ kinds });
+  };
+  if ($('#stretry')) $('#stretry').onclick = () => start({
+    kinds: ['image', 'video'], models: [...new Set(failed.map((c) => c.model_id))] });
+  if ($('#ststop')) $('#ststop').onclick = async (e) => {
+    e.target.disabled = true;
+    await fetch('/api/selftest/stop', { method: 'POST' });
+    renderSelftest();
+  };
+  if ($('#stcopy')) $('#stcopy').onclick = async (e) => {
+    try { await navigator.clipboard.writeText(run.report); e.target.textContent = '已複製'; }
+    catch { prompt('複製這段：', run.report); }
+  };
+  if (going && !$('#tab-set').classList.contains('hidden')) {
+    SELFTEST_TIMER = setTimeout(renderSelftest, 3000);
+  }
 }
 
 /* ---------- 圖片 ---------- */

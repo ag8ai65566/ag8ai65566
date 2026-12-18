@@ -1,7 +1,7 @@
 """Pre-flight check: ComfyUI, custom nodes, model files and every graph.
 
     docker compose run --rm app python check.py
-    .\venv\Scripts\python.exe app\check.py
+    .\\venv\\Scripts\\python.exe app\\check.py
 """
 
 from __future__ import annotations

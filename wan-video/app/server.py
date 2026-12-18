@@ -60,6 +60,7 @@ import registry
 import reverse
 import runner as runner_mod
 import runpod
+import selftest
 import sources
 import tags
 import training
@@ -191,6 +192,7 @@ async def startup() -> None:
     cloud.store.load()
     APPROACH.load()
     LABS.load()
+    SELFTEST.load()
     # A finished download changes what ComfyUI can offer, and its /object_info
     # is cached; drop that cache or the new model looks uninstalled.
     models.on_change = client.invalidate
@@ -616,8 +618,11 @@ async def run_job(record: library.Record, image_bytes: bytes,
         record.message = text
         # Never go backwards: a branched graph finishes nodes out of order,
         # and a bar that jumps back reads as something having gone wrong.
+        # The loaders start before the sampler has reported anything, so
+        # there may be no progress yet: reading it bare raised, and every
+        # local video was marked "detached" the moment its model loaded.
         if at:
-            record._progress = max(record._progress or 0.0, at)
+            record._progress = max(getattr(record, "_progress", 0.0) or 0.0, at)
 
     def queued(prompt_id: str) -> None:
         # Written down and saved immediately. From here ComfyUI owns a job
@@ -6021,6 +6026,224 @@ async def comfy_start() -> JSONResponse:
                    "上面那條橫幅會自己消失，消失了就可以按生成。",
         "comfy": str(found.comfy),
     })
+
+
+# -- self-test -------------------------------------------------------------------
+# One small picture or one second of video per installed model, through the
+# same submit functions and worker the pages use. See selftest.py.
+
+SELFTEST = selftest.Store(config.OUTPUT_DIR / ".selftest.json")
+_selftest_stop: set[str] = set()
+# Seconds to let ComfyUI act on /free before the next case is queued.
+SELFTEST_SETTLE = 3.0
+
+
+def _selftest_tier(model: registry.ModelDef) -> str:
+    """The smallest picture this model offers: the test is "does it run", not "how good"."""
+    return min(model.tiers, key=lambda t: workflow.tier_budget(model, t))
+
+
+def _selftest_cases(kinds: set[str], only: set[str] | None = None) -> list[selftest.Case]:
+    cases: list[selftest.Case] = []
+    if "image" in kinds:
+        known = {m.file.name for m in images.IMAGE_MODELS}
+        catalogue = list(images.IMAGE_MODELS) + [
+            images.custom_model(n) for n in installed_checkpoints() if n not in known]
+        for m in catalogue:
+            if (only and m.id not in only) or not image_status(m)["installed"]:
+                continue
+            w, h = m.sizes.get(m.default_size, (1024, 1024))
+            what = "改圖" if m.loader == "qwen_edit" else "文生圖"
+            cases.append(selftest.Case("image", m.id, m.label, f"{what} {w}×{h} · {m.steps} 步",
+                                       vram_hint_gb=m.vram_gb, bytes_hint=m.download_bytes))
+    if "video" in kinds:
+        for m in registry.runnable():
+            if (only and m.id not in only) or not models.model_status(m)["installed"]:
+                continue
+            params = config.params_for(m, lightning=bool(m.lightning))
+            frames = workflow.frames_for_seconds(selftest.VIDEO_SECONDS, params.fps)
+            if m.family == "minimax_h3":
+                # Its graph snaps the length up onto H3's own 17n+5 grid;
+                # say what will come out, not what was asked for.
+                frames = workflow.h3_length(workflow.seconds_for_frames(frames, params.fps))
+            seconds = round(frames / params.fps, 1) if params.fps else selftest.VIDEO_SECONDS
+            fast = "（加速）" if m.lightning else ""
+            cases.append(selftest.Case(
+                "video", m.id, m.label,
+                f"圖生影片 {_selftest_tier(m)} · {frames} 幀（約 {seconds:g} 秒）· {params.steps} 步{fast}",
+                vram_hint_gb=m.vram_gb, bytes_hint=m.download_bytes))
+    return selftest.order(cases)
+
+
+def _selftest_picture(run: selftest.Run) -> bytes:
+    """What the video cases animate: a picture this run made, else a drawn one."""
+    for case in run.cases:
+        if case.kind == "image" and case.status == "ok" and case.output:
+            path = config.OUTPUT_DIR / case.output
+            if path.is_file():
+                return path.read_bytes()
+    from PIL import ImageDraw
+
+    picture = Image.new("RGB", (832, 480))
+    draw = ImageDraw.Draw(picture)
+    for y in range(480):
+        shade = int(90 + 120 * y / 480)
+        draw.line([(0, y), (832, y)], fill=(shade // 2, shade // 2 + 30, shade + 30))
+    draw.rectangle([0, 340, 832, 480], fill=(60, 110, 70))
+    draw.ellipse([560, 70, 680, 190], fill=(250, 220, 140))
+    buf = io.BytesIO()
+    picture.save(buf, "PNG")
+    return buf.getvalue()
+
+
+async def _selftest_env() -> dict:
+    """The machine as ComfyUI sees it, written onto the run."""
+    env: dict = {"comfy_args": config.COMFY_ARGS}
+    try:
+        stats = await client.system_stats()
+    except Exception:  # noqa: BLE001 - the run itself reports a ComfyUI that is down
+        return env
+    system = stats.get("system") or {}
+    _, v_total, _, r_total = selftest.memory_in_use(stats)
+    devices = stats.get("devices") or []
+    gpus = [d for d in devices if d.get("type") == "cuda"] or devices
+    # ComfyUI's own argv says what it is really running with; .env only says
+    # what this app would start it with, and ComfyUI may have been started by hand.
+    argv, args = list(system.get("argv") or [])[1:], []
+    skip = False
+    for a in argv:
+        if skip:
+            skip = False
+        elif a in ("--listen", "--port"):
+            skip = True
+        else:
+            args.append(a)
+    env.update({
+        "gpu": str((gpus[0] if gpus else {}).get("name", "")).split(" : ")[0].replace("cuda:0 ", ""),
+        "vram_gb": selftest.gib(v_total), "ram_gb": selftest.gib(r_total),
+        "comfy": str(system.get("comfyui_version", "")),
+        "torch": str(system.get("pytorch_version", "")),
+        "comfy_args": " ".join(args) if argv else config.COMFY_ARGS,
+    })
+    return env
+
+
+async def _selftest_submit(run: selftest.Run, case: selftest.Case) -> str:
+    try:
+        if case.kind == "image":
+            model = images.resolve(case.model_id, installed_checkpoints())
+            if model is None:
+                raise ValueError(f"不認識的圖片模型：{case.model_id}")
+            payload: dict = {"model": case.model_id, "seed": selftest.SEED, "batch": 1,
+                             "prompt": (selftest.TAG_PROMPT if model.tag_style == "danbooru"
+                                        else selftest.PHOTO_PROMPT),
+                             # The model's own negative, then the test's.
+                             "negative": ", ".join(p for p in (model.negative, selftest.SAFE_NEGATIVE) if p)}
+            if model.loader == "qwen_edit":
+                # An edit model needs something to edit.
+                name = f"selftest-{run.id}.png"
+                config.STAGING_DIR.mkdir(parents=True, exist_ok=True)
+                (config.STAGING_DIR / name).write_bytes(_selftest_picture(run))
+                payload.update(prompt=selftest.EDIT_PROMPT, init_image=name)
+            answer = await image_generate(payload)
+            return json.loads(answer.body)["id"]
+        model = registry.get(case.model_id)
+        if model is None:
+            raise ValueError(f"不認識的模型：{case.model_id}")
+        params = config.params_for(model, lightning=bool(model.lightning))
+        record = submit(
+            _selftest_picture(run), prompt=selftest.VIDEO_PROMPT, negative="",
+            source="自我檢測", model=model, tier=_selftest_tier(model),
+            length=workflow.frames_for_seconds(selftest.VIDEO_SECONDS, params.fps),
+            seed=selftest.SEED, lightning=bool(model.lightning), loras=[],
+            settings={"interpolate": 1, "interpolate_model": "", "upscaler": ""},
+        )
+        return record.id
+    except HTTPException as exc:
+        raise ValueError(str(exc.detail)) from exc
+
+
+async def _selftest_go(run: selftest.Run) -> None:
+    async def before(_case: selftest.Case) -> None:
+        # Unload the last model so this one is timed from a cold start, the way
+        # it is the first time someone picks it. Acted on while ComfyUI is idle.
+        try:
+            await client.free()
+            await asyncio.sleep(SELFTEST_SETTLE)
+        except Exception:  # noqa: BLE001 - an older ComfyUI without /free still runs the test
+            pass
+
+    async def sample() -> dict | None:
+        try:
+            return await client.system_stats()
+        except Exception:  # noqa: BLE001
+            return None
+
+    async def alive() -> bool:
+        return await sample() is not None
+
+    async def interrupt() -> None:
+        try:
+            await client.interrupt()
+        except Exception:  # noqa: BLE001
+            pass
+
+    try:
+        await selftest.drive(
+            run,
+            submit=lambda case: _selftest_submit(run, case),
+            job=lib.get, sample=sample, interrupt=interrupt, alive=alive,
+            cancelled=lambda: run.id in _selftest_stop, save=SELFTEST.save, before=before)
+    except Exception as exc:  # noqa: BLE001 - never leave a run that says "running" forever
+        traceback.print_exc()
+        run.status, run.message = "error", f"檢測本身出錯：{type(exc).__name__}: {exc}"
+        SELFTEST.save()
+    finally:
+        _selftest_stop.discard(run.id)
+
+
+@app.get("/api/selftest")
+async def selftest_get() -> JSONResponse:
+    latest = SELFTEST.latest()
+    plan = _selftest_cases({"image", "video"})
+    return JSONResponse({
+        "run": latest.public() if latest else None,
+        "plan": [{"kind": c.kind, "model_id": c.model_id, "label": c.label, "detail": c.detail}
+                 for c in plan],
+        "target": cloud.state.target,
+    })
+
+
+@app.post("/api/selftest")
+async def selftest_start(payload: dict = Body(default={})) -> JSONResponse:
+    if on_cloud():
+        raise HTTPException(400, "自我檢測只測這台電腦。先把頁首的「在哪裡跑」切回本機。")
+    if SELFTEST.running():
+        raise HTTPException(409, "已經在檢測了，等它跑完或按停止。")
+    if running or queue.qsize():
+        raise HTTPException(409, "還有工作在跑或排隊。等它們跑完再檢測，時間和顯存的數字才不會混在一起。")
+    kinds = {k for k in (payload.get("kinds") or ["image", "video"]) if k in ("image", "video")}
+    only = {str(m) for m in (payload.get("models") or [])} or None
+    cases = _selftest_cases(kinds, only)
+    if not cases:
+        raise HTTPException(400, "沒有已下載的模型可以測。先到「模型」分頁下載一個。")
+    try:
+        await client.system_stats()
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(400, comfy_client.explain(exc, config.COMFY_URL))
+    run = SELFTEST.add(selftest.new_run(cases, await _selftest_env()))
+    task = asyncio.create_task(_selftest_go(run))
+    _background.add(task)
+    task.add_done_callback(_background.discard)
+    return JSONResponse(run.public())
+
+
+@app.post("/api/selftest/stop")
+async def selftest_stop() -> JSONResponse:
+    run = SELFTEST.running()
+    if run is not None:
+        _selftest_stop.add(run.id)
+    return JSONResponse({"run": run.public() if run else None})
 
 
 @app.get("/api/health")

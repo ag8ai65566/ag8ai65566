@@ -6,6 +6,76 @@
 
 ---
 
+## 最新狀態（2026-12-18 深夜，第一個本機對話做完的事）
+
+先看這段，下面第 0～7 節是寫給第一個本機對話的，部分已經做完。
+
+- **開發 clone**：`E:\ag8ai65566`，分支 `claude/local-image-to-animation-ai-375zyw`。
+- **安裝資料夾還在 `C:\anim\wan-video`**（`wan-video-launcher.txt` 也是這個），**還沒搬**。
+  - 沒有 `E:\wan-video`，舊位置也不是 junction。
+  - 搬家要使用者自己關掉 app 和 ComfyUI 的黑色視窗，再雙擊 `move-to-drive.bat`。
+- **捷徑做好了**：桌面和開始功能表都有「wan-video 更新並啟動」。
+  - 目標是 `C:\Windows\System32\cmd.exe /c "C:\anim\wan-video\update-and-start.bat"`，圖示是 `C:\anim\wan-video\wan-video.ico`。
+  - 使用者要自己按右鍵釘到工作列（Windows 11 在「顯示其他選項」裡）。
+  - 搬家後舊路徑透過 junction 照樣能用，捷徑不用重做。
+- **安裝資料夾的 venv 升級了**（不是 git 管的東西，更新不會蓋掉）：
+  - pip 23.2.1 → 26.3.1。這台有 **Norton 攔截 HTTPS**，舊 pip 的憑證檢查會失敗；新 pip 改用 Windows 憑證庫就過了。
+  - PyTorch 2.13.0+cu126 → **2.14.1+cu130**（torchvision、torchaudio 也換成 cu130）。
+    原因：ComfyUI 0.49 的 comfy_kitchen 要 cu130，會跳警告。換完警告消失。
+  - `setup-windows.ps1` 還是裝 cu126／cu128，**還沒改**。
+- **Windows 上第一次跑完整測試**：4161 項全部通過，約 1 分鐘。為了在 Windows 上能跑，修了這些（都是測試本身的問題）：
+  - Python 的 `truncate()` 在 Windows 會真的寫零。假模型檔因此吃掉 118GB、測試跑 14 分鐘。改成稀疏檔＋`SetEndOfFile`。
+  - 假 ffmpeg／git 改用 `.cmd`，讀檔一律指定 UTF-8，路徑比對改用 `Path`。
+  - 「續傳」測試的假伺服器要先送完資料再斷線。
+- **本機自我檢測做好了**（P0），在設定分頁。程式在 `app/selftest.py`，端點在 `server.py` 的 `/api/selftest`。
+- **自我檢測抓到一個真的 bug，已修**：
+  - 影片工作一開始載模型，`server.py` 的 `node_started` 讀還不存在的 `record._progress` 就丟錯。
+  - 結果是**每一支本機影片**都在一開始被標成 `detached`（「這個 app 等不下去了…」），進度條不動。
+    靠每 15 秒一次的 reattach 才把成品撿回來，所以影片還是會出現。
+  - 測試沒抓到，是因為假 ComfyUI 從來不送「現在跑到哪個節點」。現在 `tests/fake_comfy.py` 會照真的 ComfyUI 那樣送。
+
+### GPU 實測結果（RTX 3080 10GB、32GB RAM、ComfyUI 0.49.0、PyTorch 2.14.1+cu130）
+
+`COMFY_ARGS=--lowvram`（使用者原本的設定），每一項開始前先 `/free` 清空顯存，所以時間包含載入模型。
+圖片和影片分兩輪跑；影片那一輪用的是畫出來的 832×480 測試圖。顯存是整張卡的已用量。
+記憶體是整台電腦的已用量，背景有使用者其他的程式。
+
+| 模型 | 內容 | 秒 | 顯存最多 | 記憶體最多 |
+| --- | --- | --- | --- | --- |
+| Illustrious XL | 1024×1024，28 步 | 16.9 | 8.4GB | 24.4GB |
+| Pony V6 XL | 1024×1024，25 步 | 13.4 | 8.9GB | 24.6GB |
+| LUSTIFY v9 | 832×1216，30 步 | 18.1 | 9.8GB | 25.7GB |
+| NoobAI-XL v1.1 | 832×1216，28 步 | 32.8 | 9.7GB | 25.7GB |
+| HunyuanVideo 1.5 480p | 832×480，25 幀，20 步 | 94.7 | 9.8GB | 29.3GB |
+| HunyuanVideo 1.5 720p | 同上（最小檔位） | 88.2 | 9.8GB | 23.4GB |
+| Wan 2.2 14B Q4 | 832×480，17 幀，4 步 | 52.5 | 9.4GB | 30.9GB |
+| Wan 2.2 14B fp8 | 832×480，17 幀，4 步 | 28.5 | 8.9GB | 29.8GB |
+| MiniMax H3 | 960×544，39 幀，6 步，有聲音 | 46.0 | 9.7GB | 29.8GB |
+
+- 9 個全部成功。每個輸出都用 ffprobe 看過幀數、也抽一格看過畫面，沒有全黑或壞掉的。
+- 影片時記憶體用到 29～31GB（總共 31.7GB），**系統記憶體是 10GB 卡跑影片的瓶頸**，背景開著別的東西會很慢。
+- H3 的長度會被拉到 17n+5 幀，所以「1 秒」實際上是 39 幀（約 1.6 秒）。自我檢測的說明已改成寫實際幀數。
+- 原本的測試提詞只寫 `1girl`，NoobAI 生出半裸的圖。跑完之後改了：提詞明確寫成人、穿毛衣，
+  負面提詞在模型自己的預設後面加上 `nsfw, nude, … child, loli`。**新提詞還沒在 GPU 上跑過**（時間應該不受影響）。
+
+### Dynamic VRAM 和 `--lowvram`（P0 第二項，查到一半）
+
+- **看 ComfyUI 0.49.0 的原始碼**（`comfy/cli_args.py`、`comfy/model_management.py`）：
+  - `--lowvram` 的說明就寫著「dynamic vram 開著時沒有作用」。程式裡 LOW_VRAM 和 NORMAL_VRAM 走同一條路，
+    Dynamic VRAM（aimdo）開著時，載入位置也不看這個設定。
+  - 會關掉 Dynamic VRAM 的是 `--novram`、`--highvram`、`--gpu-only`、`--cpu`、`--disable-dynamic-vram`。
+    **`--normalvram` 不會**，之前「據說會」是錯的。
+  - GGUF（Wan Q4）不走 Dynamic VRAM，還是舊的「部分載入」。
+- **所以 app 現在的建議有問題**：模型分頁在顯存不到建議值 45% 時建議 `--novram`（`server.py` 的兩處 `flags = ...`），
+  這會**關掉** Dynamic VRAM。README、guide、faq、windows-tutorial、`.env.example`、`envfile.py` 的說明，
+  以及 `setup-windows.ps1`（10GB 卡寫 `--lowvram`）都還是舊說法。**還沒改，要先問使用者。**
+- 實測比較沒做成：拿掉 `--lowvram` 重跑那一輪，圖片時間一樣（15～17 秒）。
+  但跑影片時使用者另一個對話的 Blender／mmd-restage 算圖同時在用顯卡和記憶體，
+  記憶體只剩 1GB、一直在用分頁檔（Wan Q4 從 52 秒變 860 秒），所以那一輪的數字不能拿來比，已中止。
+  要比的話，等機器上沒有別的 GPU 工作時再跑。
+
+---
+
 ## 0. 接手後先做這幾件事
 
 1. **確認資料夾**：
@@ -142,6 +212,7 @@ wan-video/
 | refs.py | 官方參考圖庫：分角色、一鍵當來源圖或構圖參考 |
 | reverse.py | 反推：一張圖 → 照著做會最像的配方 |
 | runner.py | 一鍵排完一整集的鏡頭 |
+| selftest.py | 本機自我檢測：每個已下載的模型真的生一次，記時間、顯存、記憶體 |
 | shortdrama.py | 短劇：分鏡表、每顆鏡頭要生什麼、哪裡有問題 |
 | sources.py | 只知道檔名時，判斷模型檔從哪來 |
 | styles.py | 畫風配方（渲染、光線、構圖組合） |
@@ -255,7 +326,10 @@ wan-video/
   - 0.49.2 時：開機、三個節點套件載入、沒帶憑證被擋（401）、經驗證門跑完。
 
 **沒做到的：**
-- **沒有任何紀錄顯示這個專案的工作流程在 GPU 上真的生成過一張圖或一段影片。**
+- ~~沒有任何紀錄顯示這個專案的工作流程在 GPU 上真的生成過~~：2026-12-18 用自我檢測在使用者的
+  RTX 3080 上跑過 9 個模型，全部成功（見最上面「最新狀態」）。只測了最小尺寸、最短長度、預設設定；
+  LoRA、放大、補幀、更長的影片、其他底模還沒在 GPU 上跑過。
+  （另外，使用者的素材庫裡有 2026-08 左右的 NoobAI 圖和 Wan Q4 影片，表示那時就生成過，只是沒有記錄下來。）
 - 沒有實際租過 Runpod。
 - `move-to-drive.ps1`、WanGP 的 Windows 腳本沒在 Windows 上跑過。
   雲端也沒辦法檢查 PowerShell 語法，因為自動模式的安全檢查不讓執行下載來的 pwsh。
@@ -272,13 +346,14 @@ wan-video/
 ## 7. 待辦（依 2026-12-18 的盤點報告，已完成的劃掉）
 
 **P0 先做：**
-- **本機自我檢測**：一鍵讓每個已下載的模型生一張小圖或一秒影片，回報成功與否、耗時、顯存。
-  這是第一次真的驗證整個專案。本機模式終於能做。
+- ~~**本機自我檢測**：一鍵讓每個已下載的模型生一張小圖或一秒影片，回報成功與否、耗時、顯存。~~
+  2026-12-18 做好並實跑過，結果在最上面「最新狀態」。
 - ~~ComfyUI 升到 0.49.x~~（雲端已固定 0.49.2，本機更新時會 git pull）。
 - **顯存建議改成 Dynamic VRAM**：0.49 起 NVIDIA 預設開著，放不下的權重自動從記憶體串流。
   - 實測後拿掉 `--lowvram`／`--normalvram` 的建議。
-  - 據說 `--normalvram` 會關掉它，這點**沒驗證**。
+  - ~~據說 `--normalvram` 會關掉它~~：查過原始碼，不會；會關掉的是 `--novram` 等（見「最新狀態」）。
   - Windows 安裝腳本目前對 10GB 卡寫 `COMFY_ARGS=--lowvram`。
+  - **還沒改**，改之前先問使用者。
 - Anima 升級包：
   - ~~LLLite~~、~~繪師實驗室認得 `@` 寫法~~。
   - **Anima-2.9B 沒做**：它的文字編碼器要作者自己的 ComfyUI 節點，核心 ComfyUI 只支援 0.6B。

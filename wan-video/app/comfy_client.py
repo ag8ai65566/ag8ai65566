@@ -521,3 +521,14 @@ class ComfyClient:
     async def interrupt(self) -> None:
         async with self._session() as s:
             await s.post(f"{self.base}/interrupt", timeout=30)
+
+    async def free(self) -> None:
+        """Ask ComfyUI to unload every model and release cached memory.
+
+        ComfyUI's own /free route (the "Unload Models" button). It only takes
+        effect between jobs, which is when the self-test calls it.
+        """
+        async with self._session() as s:
+            async with s.post(f"{self.base}/free", json={"unload_models": True, "free_memory": True},
+                              timeout=30) as r:
+                r.raise_for_status()

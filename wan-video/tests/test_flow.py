@@ -59,15 +59,47 @@ def nodes_of(graph: dict, class_type: str) -> list[dict]:
     return [n for n in graph.values() if n["class_type"] == class_type]
 
 
+def sparse_file(path: Path, size: int) -> None:
+    """A file that reports `size` bytes without taking that much disk.
+
+    On Linux truncate() alone does this. On Windows Python's truncate() grows
+    a file by writing the zeros out: one run took 118GB of the disk and most
+    of a quarter of an hour for model files that are never read. So there the
+    file is flagged sparse and its end moved by the system call that does not
+    write anything.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("wb") as fh:
+        if os.name != "nt":
+            fh.truncate(size)
+            return
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.DeviceIoControl.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPVOID,
+                                        wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD,
+                                        ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID]
+        k32.SetFilePointerEx.argtypes = [wintypes.HANDLE, ctypes.c_longlong,
+                                         ctypes.c_void_p, wintypes.DWORD]
+        k32.SetEndOfFile.argtypes = [wintypes.HANDLE]
+        handle = msvcrt.get_osfhandle(fh.fileno())
+        returned = wintypes.DWORD()
+        fsctl_set_sparse = 0x000900C4
+        if not k32.DeviceIoControl(handle, fsctl_set_sparse, None, 0, None, 0,
+                                   ctypes.byref(returned), None):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not (k32.SetFilePointerEx(handle, size, None, 0) and k32.SetEndOfFile(handle)):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+
 def install(root: Path, model, include_lightning=True) -> None:
     """Create correctly-sized sparse files so the manager sees the model as installed."""
     for f in model.all_files:
         if not include_lightning and f in model.lightning:
             continue
-        path = root / f.folder / f.name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("wb") as fh:
-            fh.truncate(f.size)
+        sparse_file(root / f.folder / f.name, f.size)
 
 
 # -- registry ----------------------------------------------------------------
@@ -873,6 +905,14 @@ class FakeHF:
             resp = web.StreamResponse(status=200, headers={"Content-Length": str(size)})
             await resp.prepare(request)
             await resp.write(b"\0" * (size // 2))
+            # Windows' proactor loop sends in the background and abort() throws
+            # away whatever has not gone yet, so the client saw no bytes at all
+            # and never had anything to resume from. Let the half go first.
+            for _ in range(100):
+                if not request.transport.get_write_buffer_size():
+                    break
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.05)
             request.transport.abort()
             return resp
 
@@ -1119,13 +1159,20 @@ async def test_server() -> None:
             check(job["length"] == 77, f"80 -> 77 frames ({job['length']})")
             check(job["lightning"] is True, "lightning honoured")
 
+            seen = set()
             for _ in range(300):
                 async with s.get(f"{base}/api/jobs/{job['id']}") as r:
                     job = await r.json()
+                seen.add(job["status"])
                 if job["status"] in ("done", "error"):
                     break
                 await asyncio.sleep(0.1)
             check(job["status"] == "done", f"job done ({job['status']}: {job['message']})")
+            # The fake announces each node as ComfyUI does, loaders first. A
+            # crash in following those along used to leave the job "detached",
+            # to be collected later, on every local video.
+            check("detached" not in seen,
+                  f"…followed to the end, never given up on ({sorted(seen)})")
             check(job["size"] == "512x768", f"2:3 input at 480p budget ({job['size']})")
 
             g = fake.graphs[-1]
@@ -1146,13 +1193,16 @@ async def test_server() -> None:
             form.add_field("tier", "720p")
             async with s.post(f"{base}/api/generate", data=form) as r:
                 job2 = await r.json()
+            seen = set()
             for _ in range(300):
                 async with s.get(f"{base}/api/jobs/{job2['id']}") as r:
                     job2 = await r.json()
+                seen.add(job2["status"])
                 if job2["status"] in ("done", "error"):
                     break
                 await asyncio.sleep(0.1)
             check(job2["status"] == "done", f"hunyuan job done ({job2['status']}: {job2['message']})")
+            check("detached" not in seen, f"…and never given up on ({sorted(seen)})")
             g2 = fake.graphs[-1]
             check(len(nodes_of(g2, "HunyuanVideo15ImageToVideo")) == 1, "hunyuan graph submitted")
             check(len(nodes_of(g2, "DualCLIPLoader")) == 1, "hunyuan dual encoder used")
@@ -1965,10 +2015,7 @@ async def test_new_endpoints() -> None:
     models_dir = TMP / "ep-models"
     install(models_dir, registry.get("wan22-14b-fp8"))
     for f in images.get("illustrious").all_files:
-        path = models_dir / f.folder / f.name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("wb") as fh:
-            fh.truncate(f.size)
+        sparse_file(models_dir / f.folder / f.name, f.size)
     (models_dir / "loras").mkdir(parents=True, exist_ok=True)
     (models_dir / "loras" / "my_style.safetensors").write_bytes(b"\0" * 2048)
     (models_dir / "upscale_models").mkdir(parents=True, exist_ok=True)
@@ -6331,6 +6378,21 @@ def test_assemble(tmp: Path) -> None:
     # A stand-in ffmpeg that only answers "what can you do". Enough to exercise
     # the capability check, which the container's stripped ffmpeg cannot.
     def fake_ffmpeg(name: str, *, apad: bool) -> str:
+        if os.name == "nt":
+            # Windows runs no #!/bin/sh script; a .cmd answers the same two
+            # questions. ^ escapes the | and > that cmd would treat as pipes.
+            path = tmp / f"{name}.cmd"
+            path.write_bytes((
+                "@echo off\r\n"
+                'if "%~2"=="-encoders" (\r\n'
+                "  echo  V....D libx264 H.264\r\n"
+                "  echo  A....D aac AAC\r\n"
+                ")\r\n"
+                'if "%~2"=="-filters" (\r\n'
+                "  echo  ... anullsrc ^|-^>A Null audio source.\r\n"
+                + ("  echo  ... apad A-^>A Pad audio.\r\n" if apad else "")
+                + ")\r\n").encode("ascii"))
+            return str(path)
         path = tmp / name
         path.write_text(
             "#!/bin/sh\n"
@@ -7491,10 +7553,7 @@ async def test_review_regressions() -> None:
     models_dir = TMP / "rev-models"
     install(models_dir, registry.get("wan22-14b-fp8"))
     for f in images.get("illustrious").all_files:
-        path = models_dir / f.folder / f.name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("wb") as fh:
-            fh.truncate(f.size)
+        sparse_file(models_dir / f.folder / f.name, f.size)
     # A checkpoint the user installed themselves.
     (models_dir / "checkpoints" / "myMerge_v3.safetensors").write_bytes(b"\0" * 2048)
 
@@ -8707,6 +8766,331 @@ async def test_approach() -> None:
             server.lib.records.pop(job, None)
 
 
+async def test_selftest() -> None:
+    """本機自我檢測: one small job per installed model, without a GPU.
+
+    The loop is driven with stand-ins for ComfyUI and the job list, so every
+    ending - made a file, failed, refused, too slow, ComfyUI gone, stopped -
+    is checked exactly. Then once through the server's endpoints with the
+    generators stubbed, to check the wiring and the refusals.
+    """
+    import types as pytypes
+
+    import config
+    import images
+    import library
+    import selftest
+    import server
+    import workflow
+    from fastapi import HTTPException
+
+    section("本機自我檢測: the loop")
+    C = selftest.Case
+    ordered = selftest.order([
+        C("video", "h3", "MiniMax H3", vram_hint_gb=24, bytes_hint=50),
+        C("video", "fp8", "Wan fp8", vram_hint_gb=24, bytes_hint=33),
+        C("image", "noob", "NoobAI", vram_hint_gb=8),
+        C("video", "hy", "Hunyuan 480p", vram_hint_gb=10),
+    ])
+    check([c.model_id for c in ordered] == ["noob", "hy", "fp8", "h3"],
+          f"pictures first, then video from light to heavy, the biggest download last ({[c.model_id for c in ordered]})")
+    gb = 1024 ** 3
+    stats = {"devices": [{"type": "cuda", "name": "cuda:0 RTX", "vram_total": 10 * gb, "vram_free": 3 * gb}],
+             "system": {"ram_total": 32 * gb, "ram_free": 12 * gb}}
+    v_used, v_total, r_used, r_total = selftest.memory_in_use(stats)
+    check((v_used, v_total, r_used, r_total) == (7 * gb, 10 * gb, 20 * gb, 32 * gb),
+          "memory in use is total minus free, for the card and the machine")
+    check(selftest.memory_in_use({}) == (0.0, 0.0, 0.0, 0.0), "…and nothing reported means nothing, not an error")
+
+    def harness(plan: dict, *, alive_after_error=True, stop_after: int | None = None):
+        """`plan` maps model id -> how its job goes: ok, error, refuse, slow."""
+        jobs: dict[str, pytypes.SimpleNamespace] = {}
+        polls: dict[str, int] = {}
+        calls = {"interrupt": 0, "before": [], "submitted": []}
+        now = [0.0]
+
+        async def submit(case):
+            calls["submitted"].append(case.model_id)
+            how = plan[case.model_id]
+            if how == "refuse":
+                raise ValueError("還沒下載完")
+            jid = f"j-{case.model_id}"
+            jobs[jid] = pytypes.SimpleNamespace(status="queued", message="", started=None,
+                                                finished=None, output=None, how=how)
+            return jid
+
+        def job(jid):
+            rec = jobs.get(jid)
+            if rec is None:
+                return None
+            polls[jid] = polls.get(jid, 0) + 1
+            n = polls[jid]
+            if rec.how == "slow":
+                rec.status = "running"
+            elif n == 2:
+                rec.status, rec.started = "running", 100.0
+            elif n >= 4:
+                rec.finished = 112.5
+                if rec.how == "ok":
+                    rec.status, rec.output = "done", f"{jid}.png"
+                else:
+                    rec.status, rec.message = "error", "CUDA out of memory"
+            return rec
+
+        async def sample():
+            used = 9 if any(r.status == "running" for r in jobs.values()) else 1
+            return {"devices": [{"type": "cuda", "vram_total": 10 * gb, "vram_free": (10 - used) * gb}],
+                    "system": {"ram_total": 32 * gb, "ram_free": 8 * gb}}
+
+        async def interrupt():
+            calls["interrupt"] += 1
+
+        async def alive():
+            return alive_after_error
+
+        async def before(case):
+            calls["before"].append(case.model_id)
+
+        def cancelled():
+            return stop_after is not None and len(calls["submitted"]) > stop_after
+
+        def clock():
+            now[0] += 60
+            return now[0]
+
+        kw = dict(submit=submit, job=job, sample=sample, interrupt=interrupt, alive=alive,
+                  cancelled=cancelled, save=lambda: None, before=before, tick=0,
+                  timeout_for=lambda c: 300, clock=clock)
+        return kw, calls
+
+    def cases(*ids):
+        return [C("image" if i.startswith("img") else "video", i, i.upper()) for i in ids]
+
+    run = selftest.new_run(cases("img-a", "img-b", "vid-c", "vid-d"), {"gpu": "RTX 3080", "vram_gb": 10})
+    kw, calls = harness({"img-a": "ok", "img-b": "error", "vid-c": "refuse", "vid-d": "ok"})
+    await selftest.drive(run, **kw)
+    by = {c.model_id: c for c in run.cases}
+    check(run.status == "done" and run.finished, f"a run with mixed results still finishes ({run.status})")
+    check(by["img-a"].status == "ok" and by["img-a"].output == "j-img-a.png",
+          "a job that made a file is a success, with the file")
+    check(by["img-a"].seconds == 12.5, f"…timed by the job's own start and finish, not the queue ({by['img-a'].seconds})")
+    check(by["img-a"].vram_peak_gb == 9.0 and by["img-a"].ram_peak_gb == 24.0,
+          f"…with the most memory seen while it ran ({by['img-a'].vram_peak_gb}, {by['img-a'].ram_peak_gb})")
+    check(by["img-b"].status == "error" and "out of memory" in by["img-b"].message,
+          "a failed job is a failure, with ComfyUI's own reason")
+    check(by["vid-c"].status == "error" and "還沒下載完" in by["vid-c"].message,
+          "a case the app refuses up front fails with the refusal")
+    check(by["vid-d"].status == "ok", "…and the run carries on past both")
+    check(calls["before"] == ["img-a", "img-b", "vid-c", "vid-d"], "every case starts from a freed card")
+    check("2 個成功，2 個失敗" in run.message, f"the summary counts ({run.message})")
+
+    run = selftest.new_run(cases("vid-slow", "vid-next"))
+    kw, calls = harness({"vid-slow": "slow", "vid-next": "ok"})
+    await selftest.drive(run, **kw)
+    check(run.cases[0].status == "error" and "超過 5 分鐘" in run.cases[0].message and calls["interrupt"] == 1,
+          "a job past its time limit is interrupted and called failed")
+    check(run.cases[1].status == "ok", "…so the next model still gets the card")
+
+    run = selftest.new_run(cases("vid-a", "vid-b", "vid-c"))
+    kw, calls = harness({"vid-a": "error", "vid-b": "ok", "vid-c": "ok"}, alive_after_error=False)
+    await selftest.drive(run, **kw)
+    check(run.status == "error" and [c.status for c in run.cases] == ["error", "skipped", "skipped"],
+          "when ComfyUI is gone after a failure, the rest are marked not tested rather than failed")
+    check("記憶體" in run.message and "VID-A" in run.message, "…and the run says where it stopped and the likely why")
+
+    run = selftest.new_run(cases("img-a", "img-b", "img-c"))
+    kw, calls = harness({"img-a": "slow", "img-b": "ok", "img-c": "ok"}, stop_after=0)
+    await selftest.drive(run, **kw)
+    check(run.status == "stopped" and [c.status for c in run.cases] == ["stopped"] * 3,
+          f"pressing stop ends the job in progress and the rest ({[c.status for c in run.cases]})")
+    check(calls["interrupt"] == 1 and calls["submitted"] == ["img-a"], "…interrupting ComfyUI, submitting nothing more")
+
+    store_path = TMP / "selftest-store.json"
+    store_path.unlink(missing_ok=True)
+    store = selftest.Store(store_path)
+    going = selftest.new_run(cases("img-a"))
+    going.cases[0].status = "running"
+    store.add(going)
+    for _ in range(6):
+        store.add(selftest.new_run(cases("img-a")))
+    again = selftest.Store(store_path)
+    again.load()
+    check(len(again.runs) == selftest.KEEP_RUNS, f"only the last {selftest.KEEP_RUNS} runs are kept")
+    store_path.unlink()
+    store = selftest.Store(store_path)
+    store.add(going)
+    again = selftest.Store(store_path)
+    again.load()
+    check(again.runs[going.id].status == "stopped" and again.runs[going.id].cases[0].status == "stopped",
+          "a run that was going when the app closed comes back as stopped, not running forever")
+
+    done = selftest.new_run(cases("img-a", "vid-b"), {"gpu": "RTX 3080", "vram_gb": 10, "ram_gb": 32,
+                                                      "comfy": "0.49.0", "torch": "2.14.1+cu130",
+                                                      "comfy_args": "--lowvram"})
+    done.cases[0].status, done.cases[0].seconds, done.cases[0].vram_peak_gb = "ok", 16.9, 8.4
+    done.cases[1].status, done.cases[1].message = "error", "CUDA out of memory"
+    text = selftest.report(done)
+    check(all(s in text for s in ("RTX 3080", "顯存 10GB", "PyTorch 2.14.1+cu130", "COMFY_ARGS=--lowvram",
+                                  "[成功] 圖｜IMG-A", "16.9 秒", "顯存最多用到 8.4GB", "[失敗] 影片｜VID-B",
+                                  "CUDA out of memory")),
+          "the copyable report names the machine, each model, its time, memory and failure")
+    check(done.public()["report"] == text and done.public()["counts"]["ok"] == 1,
+          "…and comes with the run the page reads")
+
+    section("本機自我檢測: through the server")
+    saved = (server.image_generate, server.submit, server.image_status, server.models.model_status,
+             server.client.system_stats, server.client.free, server.client.interrupt,
+             server.cloud.state.target, set(server.running), server.queue, server.SELFTEST_SETTLE)
+    # No worker runs in this process, so jobs other tests queued are still in
+    # the real queue; a self-test (rightly) refuses to start behind them.
+    server.queue = asyncio.Queue()
+    server.SELFTEST_SETTLE = 0
+    # Results and pictures go to a folder of the test's own. In-process,
+    # `server` was configured for the real outputs folder, and a test run
+    # there overwrote the history of real runs on the GPU.
+    saved_place = (config.OUTPUT_DIR, server.SELFTEST)
+    real_results = config.OUTPUT_DIR / ".selftest.json"
+    real_before = real_results.read_bytes() if real_results.is_file() else None
+    config.OUTPUT_DIR = TMP / "selftest-out"
+    config.OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    server.SELFTEST = selftest.Store(config.OUTPUT_DIR / ".selftest.json")
+    gave_video: list[bytes] = []
+    gave_image: list[dict] = []
+
+    async def fake_generate(payload):
+        gave_image.append(dict(payload))
+        job = f"st{len(server.lib.records):04d}"
+        name = f"{job}.png"
+        PILImage = __import__("PIL.Image", fromlist=["Image"])
+        PILImage.new("RGB", (64, 96), (200, 40, 40)).save(config.OUTPUT_DIR / name)
+        server.lib.records[job] = library.Record(id=job, model_id=payload["model"], prompt=payload["prompt"],
+                                                 kind="image", status="done", output=name,
+                                                 started=10.0, finished=14.0)
+        return server.JSONResponse({"id": job})
+
+    def fake_submit(image_bytes, **kw):
+        gave_video.append(image_bytes)
+        job = f"sv{len(server.lib.records):04d}"
+        rec = library.Record(id=job, model_id=kw["model"].id, prompt=kw["prompt"], status="done",
+                             output=f"{job}.mp4", started=20.0, finished=50.0, tier=kw["tier"],
+                             length=kw["length"])
+        server.lib.records[job] = rec
+        return rec
+
+    async def fake_stats():
+        return {"devices": [{"type": "cuda", "name": "cuda:0 NVIDIA GeForce RTX 3080 : cudaMallocAsync",
+                             "vram_total": 10 * gb, "vram_free": 2 * gb}],
+                "system": {"ram_total": 32 * gb, "ram_free": 16 * gb, "comfyui_version": "0.49.0",
+                           "pytorch_version": "2.14.1+cu130",
+                           "argv": ["main.py", "--listen", "127.0.0.1", "--port", "8188", "--lowvram"]}}
+
+    async def nothing():
+        return None
+
+    server.image_generate = fake_generate
+    server.submit = fake_submit
+    server.image_status = lambda m: {"installed": m.id == "illustrious", "usable": True, "missing": []}
+    server.models.model_status = lambda m: {"installed": m.id == "hy15-480p", "partial": False,
+                                            "missing": [], "bytes_on_disk": 0}
+    server.client.system_stats = fake_stats
+    server.client.free = nothing
+    server.client.interrupt = nothing
+    server.cloud.state.target = "local"
+    server.running.clear()
+    started_runs: list[str] = []
+    try:
+        listing = json.loads((await server.selftest_get()).body)
+        check([(p["kind"], p["model_id"]) for p in listing["plan"]] == [("image", "illustrious"), ("video", "hy15-480p")],
+              f"the page is shown exactly the installed models, pictures first ({listing['plan']})")
+        video_plan = listing["plan"][1]["detail"]
+        check("480p" in video_plan and "約 1 秒" in video_plan, f"a video case is the smallest size, one second ({video_plan})")
+        # H3's graph rounds the length up onto its 17n+5 grid; the first GPU
+        # run made 39 frames where the plan had said 25.
+        saved_status = server.models.model_status
+        server.models.model_status = lambda m: {"installed": m.id == "minimax-h3", "partial": False,
+                                                "missing": [], "bytes_on_disk": 0}
+        try:
+            h3 = server._selftest_cases({"video"})
+        finally:
+            server.models.model_status = saved_status
+        h3_detail = h3[0].detail if h3 else ""
+        check(f"{workflow.h3_length(1.04)} 幀" in h3_detail and "約 1.6 秒" in h3_detail,
+              f"…and says how many frames a model that snaps its length will really make ({h3_detail})")
+
+        server.cloud.state.target = "cloud"
+        try:
+            await server.selftest_start({})
+            check(False, "a self-test is refused while jobs go to the rented GPU")
+        except HTTPException as exc:
+            check(exc.status_code == 400 and "本機" in str(exc.detail),
+                  "a self-test is refused while jobs go to the rented GPU")
+        server.cloud.state.target = "local"
+
+        server.running.add("someone-elses-job")
+        try:
+            await server.selftest_start({})
+            check(False, "a self-test waits for the user's own jobs")
+        except HTTPException as exc:
+            check(exc.status_code == 409 and "排隊" in str(exc.detail), "a self-test waits for the user's own jobs")
+        server.running.clear()
+
+        try:
+            await server.selftest_start({"kinds": ["image"], "models": ["no-such-model"]})
+            check(False, "nothing to test is said in words")
+        except HTTPException as exc:
+            check(exc.status_code == 400 and "下載" in str(exc.detail), "nothing to test is said in words")
+
+        out = json.loads((await server.selftest_start({})).body)
+        started_runs.append(out["id"])
+        check(out["env"].get("gpu") == "NVIDIA GeForce RTX 3080" and out["env"].get("comfy_args") == "--lowvram",
+              f"the run records the card and the arguments ComfyUI really runs with ({out['env']})")
+        for _ in range(200):
+            run = server.SELFTEST.runs[out["id"]]
+            if run.status != "running":
+                break
+            await asyncio.sleep(0.05)
+        check(run.status == "done" and [c.status for c in run.cases] == ["ok", "ok"],
+              f"a run goes through both cases ({run.status}: {[(c.status, c.message) for c in run.cases]})")
+        first = (config.OUTPUT_DIR / run.cases[0].output).read_bytes()
+        check(gave_video and gave_video[0] == first,
+              "the video case animates the picture the image case just made")
+        check(run.cases[1].seconds == 30.0, "…and is timed by its own job")
+        asked = gave_image[0] if gave_image else {}
+        own_negative = images.get("illustrious").negative
+        check("adult" in asked.get("prompt", "") and "sweater" in asked.get("prompt", ""),
+              f"the test picture asks for a dressed adult ({asked.get('prompt')})")
+        check(asked.get("negative", "").startswith(own_negative)
+              and all(t in asked.get("negative", "") for t in ("nsfw", "nude", "child", "loli")),
+              "…keeping the model's own negative prompt and adding the test's after it")
+
+        server.SELFTEST.runs[out["id"]].status = "running"
+        try:
+            await server.selftest_start({})
+            check(False, "a second run is refused while one is going")
+        except HTTPException as exc:
+            check(exc.status_code == 409, "a second run is refused while one is going")
+        stopped = json.loads((await server.selftest_stop()).body)
+        check(stopped["run"]["id"] == out["id"] and out["id"] in server._selftest_stop,
+              "stop marks the running run")
+        server._selftest_stop.discard(out["id"])
+        server.SELFTEST.runs[out["id"]].status = "done"
+    finally:
+        (server.image_generate, server.submit, server.image_status, server.models.model_status,
+         server.client.system_stats, server.client.free, server.client.interrupt,
+         server.cloud.state.target, running_before, server.queue, server.SELFTEST_SETTLE) = saved
+        config.OUTPUT_DIR, server.SELFTEST = saved_place
+        server.running.clear()
+        server.running.update(running_before)
+        for job in [k for k in server.lib.records if k.startswith(("st0", "sv0"))]:
+            server.lib.records.pop(job, None)
+    real_after = real_results.read_bytes() if real_results.is_file() else None
+    check(real_after == real_before and not any(rid in server.SELFTEST.runs for rid in started_runs),
+          "the test's runs stay in its own folder: the real results file is left as it was")
+
+    page = (ROOT / "app" / "static" / "index.html").read_text(encoding="utf-8")
+    check('id="selftestcard"' in page and "renderSelftest()" in page and "'/api/selftest'" in page
+          and "/api/selftest/stop" in page, "the settings tab has the self-test card wired to its endpoints")
+
 
 async def test_ipadapter() -> None:
     """IP-Adapter: a reference picture as a one-off LoRA, for SDXL checkpoints.
@@ -8966,7 +9350,9 @@ async def test_cloud_training() -> None:
     finally:
         os.environ["WAN_TRAIN_CMD"] = saved_cmd
     flags = {a for a in argv if a.startswith("--") and a != "--num_cpu_threads_per_process"}
-    check(argv[:2] == ["/v/bin/accelerate", "launch"] and "sdxl_train_network.py" in argv,
+    # Spelled through Path so the check also holds where the tests run on
+    # Windows; the agent itself only ever runs on the rented Linux machine.
+    check(argv[:2] == [str(Path("/v/bin/accelerate")), "launch"] and "sdxl_train_network.py" in argv,
           "the real run is the documented `accelerate launch sdxl_train_network.py`")
     check(flags <= known, f"…using only flags v0.12.3 defines ({sorted(flags - known)})")
     lr = argv.index("--text_encoder_lr")
@@ -9648,6 +10034,8 @@ async def test_wangp() -> None:
         config.REPO = root
         wangp.running = lambda *a, **k: False
         server.subprocess.Popen = lambda cmd, **kw: spawned.append((cmd, kw))
+        # Whatever system the tests themselves run on.
+        server.os = pytypes.SimpleNamespace(name="posix")
         try:
             await server.wangp_run("start")
             check(False, "on a system that is not Windows the buttons say so")
@@ -9719,7 +10107,7 @@ async def test_wangp() -> None:
           "adult material stays on this computer, and the line on minors and real faces is stated")
     keep = (ROOT / "update-windows.ps1").read_bytes().decode("utf-8-sig")
     check("'WanGP')" in keep, "updating this app never touches the WanGP folder")
-    check("WanGP/" in (ROOT / ".gitignore").read_text(), "…and git ignores it")
+    check("WanGP/" in (ROOT / ".gitignore").read_text(encoding="utf-8"), "…and git ignores it")
     launcher = (ROOT / "update-and-start.bat").read_text(encoding="ascii")
     check(launcher.index("if errorlevel 4 goto wangp") < launcher.index("if errorlevel 3 goto update_only"),
           "the one-file launcher's option 4 is tested before 3 (errorlevel means 'at least')")
@@ -9853,9 +10241,7 @@ async def test_review_fixes() -> None:
                   "a download that leaves less than the headroom free is refused before it starts, saying how much")
         check("big" not in manager.history and manager.queue.empty(), "…and nothing was queued")
         part = root / "loras" / "a.safetensors.part"
-        part.parent.mkdir(parents=True, exist_ok=True)
-        with part.open("wb") as fh:
-            fh.truncate(2 * gib)
+        sparse_file(part, 2 * gib)
         manager.check_space([(root / "loras" / "a.safetensors", 9 * gib)])
         check(True, "bytes already in the .part file are not counted twice (resuming 7GB of 9GB fits)")
         part.unlink()
@@ -10476,7 +10862,7 @@ def test_windows_script_encoding() -> None:
     check(f"/archive/refs/heads/{branch}.zip" in launcher,
           "…and its first-install hint points at the same branch the updater downloads")
 
-    attrs = (ROOT / ".gitattributes").read_text()
+    attrs = (ROOT / ".gitattributes").read_text(encoding="utf-8")
     check("*.ps1 -text" in attrs, ".gitattributes stops git normalising .ps1 endings")
     check("*.bat -text" in attrs, ".gitattributes stops git normalising .bat endings")
 
@@ -10532,6 +10918,11 @@ def test_git_stderr_is_not_an_error() -> None:
 
     def stub_git(message: str, code: int) -> None:
         """A git that behaves like the real one: chatter on stderr, then exit."""
+        if os.name == "nt":
+            # Found ahead of the real git.exe because its folder leads PATH.
+            (work / "bin" / "git.cmd").write_bytes(
+                f"@echo off\r\necho {message} 1>&2\r\nexit /b {code}\r\n".encode("ascii"))
+            return
         shim = work / "bin" / "git"
         shim.write_text(
             "#!/bin/sh\n"
@@ -10572,7 +10963,7 @@ def test_git_stderr_is_not_an_error() -> None:
         done = subprocess.run(
             [pwsh, "-NoProfile", "-File", str(path)],
             capture_output=True, text=True, timeout=120,
-            env={**os.environ, "PATH": f"{work / 'bin'}:{os.environ['PATH']}"},
+            env={**os.environ, "PATH": f"{work / 'bin'}{os.pathsep}{os.environ['PATH']}"},
         )
         return done.stdout + done.stderr
 
@@ -11118,6 +11509,7 @@ async def main() -> int:
     await test_new_image_families()
     await test_moss_and_anima_control()
     await test_approach()
+    await test_selftest()
     await test_ipadapter()
     await test_qwen_edit()
     await test_cloud_training()

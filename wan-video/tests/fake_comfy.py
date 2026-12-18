@@ -207,11 +207,28 @@ class FakeComfy:
             )
             return ws
 
-        for step in range(1, 5):
-            await ws.send_json(
-                {"type": "progress", "data": {"value": step, "max": 4, "prompt_id": "fake-prompt-1"}}
-            )
-            await asyncio.sleep(0.01)
+        # As a real ComfyUI does: each node is announced as it starts, the
+        # loaders before the sampler has said anything about progress. A fake
+        # that only sent progress let a crash on the first loader go unseen
+        # until the first real GPU run.
+        graph = self.graphs[-1] if len(self.graphs) > before else {}
+        samplers = [n for n, node in graph.items() if "Sampler" in str(node.get("class_type"))]
+        first = [n for n in graph if n not in samplers]
+        for node_id in first[:len(first) // 2]:
+            await ws.send_json({"type": "executing", "data": {"node": node_id, "prompt_id": "fake-prompt-1"}})
+        # One run of progress, however many samplers, as the client tests expect.
+        for index, node_id in enumerate(samplers or [None]):
+            if node_id is not None:
+                await ws.send_json({"type": "executing", "data": {"node": node_id, "prompt_id": "fake-prompt-1"}})
+            if index:
+                continue
+            for step in range(1, 5):
+                await ws.send_json(
+                    {"type": "progress", "data": {"value": step, "max": 4, "prompt_id": "fake-prompt-1"}}
+                )
+                await asyncio.sleep(0.01)
+        for node_id in first[len(first) // 2:]:
+            await ws.send_json({"type": "executing", "data": {"node": node_id, "prompt_id": "fake-prompt-1"}})
         await ws.send_json({"type": "executing", "data": {"node": None, "prompt_id": "fake-prompt-1"}})
         async for msg in ws:
             if msg.type is WSMsgType.ERROR:

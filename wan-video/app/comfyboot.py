@@ -167,7 +167,7 @@ def listen_for(url: str) -> tuple[str, str]:
 def split_args(args: str) -> list[str]:
     """`COMFY_ARGS` from .env, as argv. Quoted paths stay in one piece.
 
-    `.split()` broke `--foo "D:\My Files"` into two arguments, which is how a
+    `.split()` broke `--foo "D:\\My Files"` into two arguments, which is how a
     perfectly correct setting turns into an unreadable ComfyUI error.
     """
     try:
