@@ -15,7 +15,9 @@ FastAPI 後端（`app/server.py`）＋單頁前端（`app/static/index.html`）�
 
 ## 跟使用者溝通
 
-- 一律用**繁體中文**回答。講清楚要按什麼、在哪裡；不要丟術語、不要叫他自己去改程式。
+- 一律用**繁體中文**回答，**沒有例外**：最後的報告、過程中的每一句進度回報、傳檔說明、提問都是
+  （程式碼、指令、檔名、路徑、專有名詞可以保留原文）。2026-12-18 曾用英文報告，使用者要求寫死這條。
+- 講清楚要按什麼、在哪裡；不要丟術語、不要叫他自己去改程式。
 - 每次都老實講**沒驗證到的部分**：沒在 GPU 上跑過、沒實際租過 Runpod、某支 Windows 腳本沒實跑過……
   「通過 ComfyUI 的結構驗證」不等於「能生成」，不要混在一起講。
 - 沒有被要求就不要開 PR。
@@ -65,7 +67,7 @@ FastAPI 後端（`app/server.py`）＋單頁前端（`app/static/index.html`）�
 ## 怎麼開發
 
 - 測試（不需要顯卡）：在 `wan-video` 資料夾執行 `python tests/test_flow.py`，最後一行是 `所有測試通過`
-  （2026-12-18 是 4096 項）。需要先裝 `app/requirements.txt`；在使用者電腦上可以直接用安裝資料夾的
+  （2026-12-18 是 4229 項，Windows 上約 1 分鐘）。需要先裝 `app/requirements.txt`；在使用者電腦上可以直接用安裝資料夾的
   `venv\Scripts\python.exe`。有 PowerShell 的話，測試也會檢查每支 `.ps1` 的語法（雲端沒辦法做這件事）。
 - 對真的 ComfyUI 驗證每個工作流程：`COMFY_URL=http://127.0.0.1:8188 python tests/test_flow.py --live`；
   執行前檢查：`app/check.py`。

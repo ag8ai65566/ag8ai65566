@@ -22,7 +22,7 @@
   - pip 23.2.1 → 26.3.1。這台有 **Norton 攔截 HTTPS**，舊 pip 的憑證檢查會失敗；新 pip 改用 Windows 憑證庫就過了。
   - PyTorch 2.13.0+cu126 → **2.14.1+cu130**（torchvision、torchaudio 也換成 cu130）。
     原因：ComfyUI 0.49 的 comfy_kitchen 要 cu130，會跳警告。換完警告消失。
-  - `setup-windows.ps1` 還是裝 cu126／cu128，**還沒改**。
+  - ~~`setup-windows.ps1` 還是裝 cu126／cu128~~：2026-12-18 第二輪改了，見下面「第二輪」。
 - **Windows 上第一次跑完整測試**：4161 項全部通過，約 1 分鐘。為了在 Windows 上能跑，修了這些（都是測試本身的問題）：
   - Python 的 `truncate()` 在 Windows 會真的寫零。假模型檔因此吃掉 118GB、測試跑 14 分鐘。改成稀疏檔＋`SetEndOfFile`。
   - 假 ffmpeg／git 改用 `.cmd`，讀檔一律指定 UTF-8，路徑比對改用 `Path`。
@@ -58,7 +58,36 @@
 - 原本的測試提詞只寫 `1girl`，NoobAI 生出半裸的圖。跑完之後改了：提詞明確寫成人、穿毛衣，
   負面提詞在模型自己的預設後面加上 `nsfw, nude, … child, loli`。**新提詞還沒在 GPU 上跑過**（時間應該不受影響）。
 
-### Dynamic VRAM 和 `--lowvram`（P0 第二項，查到一半）
+### 第二輪（2026-12-18 白天，使用者說「兩個都改」）
+
+- **顯存建議改成配合 Dynamic VRAM**（`server.py` 的「VRAM advice」段）：
+  - 從 ComfyUI 的 git 歷史查到：Dynamic VRAM 從 **0.16.0** 起在 NVIDIA 上預設開著（#12658，2026-02-28），
+    `--lowvram` 的說明在 0.22.0 改成「沒有作用」。還要 PyTorch 2.8 以上。
+  - `gpu_info()` 現在多回傳 `comfy_args`（ComfyUI 自己的 argv，去掉 --listen／--port）、`torch_version`、
+    `dynamic_vram`：`on`／`flag`（被參數關掉）／`old`（ComfyUI 或 PyTorch 太舊）／`unknown`（AMD、沒有 CUDA、版本讀不懂）。
+  - `on`：不建議任何參數（也絕不建議 `--novram`）。`flag`：叫使用者到設定分頁拿掉那個參數。
+    `old`、`unknown`：照舊建議 `--lowvram`／`--novram`。建議文字改成指向「設定」分頁，不再叫人改 `.env`。
+  - 看不出來的只有一件事：comfy-aimdo 有沒有真的載入成功（失敗時 ComfyUI 會在自己的視窗印警告）。
+  - `envfile.py` 的說明、README、guide、faq、windows-tutorial、`.env.example`、`Dockerfile.comfy` 都改了。
+- **安裝程式**（`setup-windows.ps1`、`setup-linux.sh`）：
+  - 顯卡是 Turing 以後（compute capability 7.5+）且驅動 580 以上 → **cu130**；50 系列驅動不夠 → cu128；
+    其他 → cu126。Turing 以後但驅動太舊會叫使用者更新驅動再重跑。
+    （CUDA 13.x 要 580 以上的驅動，是 NVIDIA 的 CUDA 13 release notes 寫的，2026-12-18 查證。）
+  - venv 裡已經有別的 CUDA 版的 torch 時，先 `pip uninstall` 再裝，不然 pip 會留著舊的。
+  - `COMFY_ARGS` 一律留空（原本 12GB 以下寫 `--lowvram`、20GB 以下寫 `--normalvram`）。
+  - Windows：**舊 pip 在 Norton 底下更新失敗時，結束代碼還是 0**（實測）。所以改成看更新後的 pip 版本，
+    低於 24.2 就用 `curl.exe`（走 Windows 憑證庫）下載新 pip、比對 PyPI 給的 sha256、從檔案安裝。
+    在這台電腦上用 Python 3.12.0 附的 pip 23.2.1 實測過：成功升到 26.3.1，之後能正常下載。
+  - 版本選擇那段在測試裡用假的 `nvidia-smi` 跑 8 種顯卡／驅動組合。
+  - **沒實測的**：整支安裝腳本從頭跑一次、真的把 cu126 換成 cu130 的那一步（要下載 2～3GB）、Linux 版（只做了語法檢查）。
+- 完整測試 **4229 項全部通過**（Windows，57 秒）。順便修了「在 Windows 上連跑兩次，第二次一開始就當掉」：
+  git 測試留下的物件檔是唯讀的，清 `tests/.tmp` 時刪不掉。現在用 `remove_tree()` 先拿掉唯讀再刪。
+- 已知、還沒修：測試會把假的 0KB 成品和紀錄寫進 `config.OUTPUT_DIR` 的預設位置（`wan-video/data/outputs`），
+  只有自我檢測那段有隔離。在開發 clone 裡跑沒關係；**不要在安裝資料夾裡跑 `tests/test_flow.py`**，會弄髒使用者的素材庫。
+- 使用者自己的 `.env` 還是 `COMFY_ARGS=--lowvram`。新版 ComfyUI 會忽略它，沒有動。
+- **沒做**：拿掉 `--lowvram` 之後在 GPU 上重新量時間（上一輪被別的程式干擾）。照原始碼它本來就沒作用，時間應該一樣。
+
+### Dynamic VRAM 和 `--lowvram`（P0 第二項；第一輪查的，第二輪已照這個改完）
 
 - **看 ComfyUI 0.49.0 的原始碼**（`comfy/cli_args.py`、`comfy/model_management.py`）：
   - `--lowvram` 的說明就寫著「dynamic vram 開著時沒有作用」。程式裡 LOW_VRAM 和 NORMAL_VRAM 走同一條路，
@@ -68,7 +97,7 @@
   - GGUF（Wan Q4）不走 Dynamic VRAM，還是舊的「部分載入」。
 - **所以 app 現在的建議有問題**：模型分頁在顯存不到建議值 45% 時建議 `--novram`（`server.py` 的兩處 `flags = ...`），
   這會**關掉** Dynamic VRAM。README、guide、faq、windows-tutorial、`.env.example`、`envfile.py` 的說明，
-  以及 `setup-windows.ps1`（10GB 卡寫 `--lowvram`）都還是舊說法。**還沒改，要先問使用者。**
+  以及 `setup-windows.ps1`（10GB 卡寫 `--lowvram`）都還是舊說法。~~還沒改，要先問使用者。~~ 第二輪改完了。
 - 實測比較沒做成：拿掉 `--lowvram` 重跑那一輪，圖片時間一樣（15～17 秒）。
   但跑影片時使用者另一個對話的 Blender／mmd-restage 算圖同時在用顯卡和記憶體，
   記憶體只剩 1GB、一直在用分頁檔（Wan Q4 從 52 秒變 860 秒），所以那一輪的數字不能拿來比，已中止。
@@ -349,11 +378,10 @@ wan-video/
 - ~~**本機自我檢測**：一鍵讓每個已下載的模型生一張小圖或一秒影片，回報成功與否、耗時、顯存。~~
   2026-12-18 做好並實跑過，結果在最上面「最新狀態」。
 - ~~ComfyUI 升到 0.49.x~~（雲端已固定 0.49.2，本機更新時會 git pull）。
-- **顯存建議改成 Dynamic VRAM**：0.49 起 NVIDIA 預設開著，放不下的權重自動從記憶體串流。
-  - 實測後拿掉 `--lowvram`／`--normalvram` 的建議。
-  - ~~據說 `--normalvram` 會關掉它~~：查過原始碼，不會；會關掉的是 `--novram` 等（見「最新狀態」）。
-  - Windows 安裝腳本目前對 10GB 卡寫 `COMFY_ARGS=--lowvram`。
-  - **還沒改**，改之前先問使用者。
+- ~~**顯存建議改成 Dynamic VRAM**~~：2026-12-18 第二輪改完（見「最新狀態」的「第二輪」）。
+  ComfyUI 0.16 起 NVIDIA 預設開著，放不下的權重自動從記憶體串流。
+  - ~~據說 `--normalvram` 會關掉它~~：查過原始碼，不會；會關掉的是 `--novram` 等。
+  - 還沒做：沒有其他 GPU 工作時，拿掉 `--lowvram` 實測一輪，確認時間一樣。
 - Anima 升級包：
   - ~~LLLite~~、~~繪師實驗室認得 `@` 寫法~~。
   - **Anima-2.9B 沒做**：它的文字編碼器要作者自己的 ComfyUI 節點，核心 ComfyUI 只支援 0.6B。

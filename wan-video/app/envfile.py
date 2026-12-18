@@ -50,7 +50,12 @@ WRITABLE = {
         "label": "ComfyUI 啟動參數",
         "secret": False,
         "restart": True,    # only read when ComfyUI is launched
-        "help": "顯存不夠時填 --lowvram，差很多就填 --novram。改完要重開 ComfyUI 才生效。",
+        # ComfyUI 0.16+ manages VRAM itself on NVIDIA cards; see the
+        # "VRAM advice" notes in server.py for what each flag really does.
+        "help": "**一般留空就好**：新版 ComfyUI（0.16 起）在 NVIDIA 顯卡上會自己管顯存，"
+                "放不下的部分自動留在系統記憶體。--lowvram 在新版沒有作用，留著也沒關係；"
+                "--novram、--highvram、--gpu-only 會關掉這個功能，不要填。"
+                "改完要重開 ComfyUI 才生效。",
     },
 }
 

@@ -36,9 +36,30 @@ command -v "$PYTHON" >/dev/null || die "需要 python3"
 PYVER="$($PYTHON -c 'import sys;print("%d.%d" % sys.version_info[:2])')"
 ok "Python $PYVER"
 
+# Which PyTorch build. ComfyUI 0.49 warns that performance "will be terrible"
+# with a CUDA build below 13.0 on any card from Turing (compute capability 7.5)
+# on. CUDA 13.x wants a driver of branch 580 or newer and no longer builds for
+# Maxwell, Pascal or Volta, so those cards, and older drivers, keep cu126
+# (cu128 on the 50 series). Checked 2026-12-18; same rule as setup-windows.ps1.
+DRIVER="$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -1 || true)"
+CAP="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -1 || true)"
+DRIVER_MAJOR="${DRIVER%%.*}"
+[[ "$DRIVER_MAJOR" =~ ^[0-9]+$ ]] || DRIVER_MAJOR=0
+TURING=0
+CAP_RE='^([0-9]+)\.([0-9]+)$'
+NAME_RE='RTX|GTX *16'
+if [[ "${CAP// /}" =~ $CAP_RE ]]; then
+  (( BASH_REMATCH[1] * 10 + BASH_REMATCH[2] >= 75 )) && TURING=1
+elif [[ "$GPU" =~ $NAME_RE ]]; then
+  TURING=1   # an old nvidia-smi without compute_cap
+fi
 CUDA=cu126
 [[ "$GPU" =~ RTX\ *50[0-9][0-9] ]] && CUDA=cu128
-ok "PyTorch 版本：$CUDA"
+if (( TURING && DRIVER_MAJOR >= 580 )); then CUDA=cu130; fi
+ok "PyTorch 版本：$CUDA（顯卡驅動 ${DRIVER:-看不出來}）"
+if (( TURING )) && [[ "$CUDA" != cu130 ]]; then
+  echo "  !! 顯卡驅動是 ${DRIVER:-看不出來} 版。更新到 580 版以上再重跑這個安裝，PyTorch 會換成 CUDA 13 版，ComfyUI 說舊版會慢很多。"
+fi
 
 say "建立虛擬環境"
 [[ -d venv ]] || "$PYTHON" -m venv venv
@@ -46,6 +67,14 @@ PIP="$ROOT/venv/bin/pip"
 VPY="$ROOT/venv/bin/python"
 "$PIP" install --upgrade pip --quiet
 ok "venv 就緒"
+
+# A venv from an earlier run may hold a PyTorch built for another CUDA
+# version, and pip keeps any "torch" it already has: take it out first.
+HAVE_TORCH="$("$VPY" -c "import importlib.metadata as m; d=[x.version for x in m.distributions() if (x.metadata['Name'] or '').lower()=='torch']; print(d[0] if d else '')")"
+if [[ -n "$HAVE_TORCH" && "$HAVE_TORCH" != *"+$CUDA" ]]; then
+  echo "  !! 已經裝的 PyTorch 是 $HAVE_TORCH，換成 $CUDA 版"
+  "$PIP" uninstall -y torch torchvision torchaudio
+fi
 
 say "安裝 PyTorch（$CUDA，約 2~3GB）"
 "$PIP" install torch torchvision torchaudio --index-url "https://download.pytorch.org/whl/$CUDA"
@@ -88,13 +117,13 @@ else
 fi
 
 if [[ ! -f .env ]]; then
-  COMFY_ARGS=""
-  [[ "$VRAM" -lt 12000 ]] && COMFY_ARGS="--lowvram"
+  # COMFY_ARGS stays empty on every card: ComfyUI 0.16+ manages VRAM itself
+  # (Dynamic VRAM). --lowvram does nothing there, and --novram would turn it off.
   cat > .env <<EOF
 MODEL=$MODEL
 LIGHTNING=true
 LORAS=
-COMFY_ARGS=$COMFY_ARGS
+COMFY_ARGS=
 EOF
   ok ".env 已建立"
 fi

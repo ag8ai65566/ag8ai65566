@@ -232,7 +232,7 @@ MOSS-Image／Kromoss 在 10GB 上跑得動，但它的文字編碼器 7GB，會�
 | **CivitAI API key** | 從 CivitAI 下載 LoRA 和寫實底模；看限制級的 CivitAI 資料和圖片 | civitai.com → 右上頭像 → Account settings → API Keys。**搜尋不用 key，下載要** |
 | **Hugging Face access token** | 下載「閘門式」倉庫（例如 LTX-2.5） | huggingface.co → Settings → Access Tokens，read 權限就夠；還要先到該模型頁按同意 |
 | **Runpod API key** | 租雲端 GPU | runpod.io → Settings → API Keys。**填 key 不會花錢** |
-| **ComfyUI 啟動參數** | 顯存不夠時加 `--lowvram`（再不行 `--novram`） | 模型分頁會告訴你該不該加 |
+| **ComfyUI 啟動參數** | **一般留空就好**：新版 ComfyUI 顯存不夠時會自動把模型的一部分放在系統記憶體。`--lowvram` 在新版沒有作用；`--novram`、`--highvram`、`--gpu-only` 會關掉這個功能，不要填 | 模型分頁會告訴你要不要改 |
 
 金鑰只會送到它自己的網站：CivitAI key 只送 civitai.com，HF token 只送 huggingface.co，Runpod key 不會送進雲端機器。
 
@@ -246,7 +246,8 @@ MOSS-Image／Kromoss 在 10GB 上跑得動，但它的文字編碼器 7GB，會�
 ## 6. 模型分頁：下載模型
 
 1. 最上面顯示你的顯卡型號和顯存。
-2. 每個模型卡片寫著建議顯存、下載大小，以及**對照你實際顯卡的建議**（例如「要加 `--lowvram`，大概慢 2～4 倍」）。
+2. 每個模型卡片寫著建議顯存、下載大小，以及**對照你實際顯卡的建議**（例如「還是跑得動，不用加任何啟動參數，會慢一些」）。
+   如果 ComfyUI 啟動參數裡有會關掉自動顯存管理的東西，這裡會叫你拿掉。
 3. 按**下載**：有即時進度、速度、剩餘時間，可以中途停掉，下次接著下載。
 4. 下載完，影片分頁和圖片分頁的下拉選單會出現它（`✓` 已下載、`·` 還沒下載、`◐` 下載到一半、`☁` 雲端可用）。
 
@@ -825,7 +826,7 @@ WanGP 的 Configuration > Deepy / Prompt Enhancer 可以改選 **Bonsai 2.5**（
 
 | 狀況 | 怎麼辦 |
 | --- | --- |
-| `CUDA out of memory` | 設定分頁「ComfyUI 啟動參數」加 `--lowvram`（還不行就 `--novram`），重開；或降解析度、縮短長度、換小模型 |
+| `CUDA out of memory` | 先看設定分頁的「ComfyUI 啟動參數」：有 `--novram`、`--highvram`、`--gpu-only` 就拿掉，重開 ComfyUI。再關掉其他用顯卡的程式（例如 Blender、遊戲），或降解析度、縮短長度、換小模型 |
 | 網頁說 ComfyUI 還沒開 | 按「幫我啟動 ComfyUI」；第一次載入要一兩分鐘 |
 | 選單裡模型標 `·` | 還沒下載，去模型分頁 |
 | CivitAI 下載 401 | 沒填 CivitAI API key |

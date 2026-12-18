@@ -35,6 +35,37 @@ function Die($lines) {
   exit 1
 }
 
+# pip before 24.2 trusts only its own list of certificates. Antivirus that
+# inspects HTTPS (Norton does) signs every site with its own root instead,
+# which Windows trusts but that list does not, so an old pip reaches nothing
+# at all. curl.exe uses Windows' certificate store, and so does pip from 24.2
+# on (truststore), so fetch a new pip with curl, check it against the hash
+# PyPI publishes, and install it from the file. Seen on a PC with Norton,
+# 2026-12-18: pip 23.2.1 failed with CERTIFICATE_VERIFY_FAILED.
+function Install-PipWithCurl($python) {
+  if (-not (Get-Command curl.exe -ErrorAction SilentlyContinue)) { return $false }
+  $dir = Join-Path $env:TEMP ('wan-video-pip-' + [guid]::NewGuid().ToString('N'))
+  New-Item -ItemType Directory -Force -Path $dir | Out-Null
+  try {
+    $meta = & curl.exe -sSfL 'https://pypi.org/pypi/pip/json'
+    if ($LASTEXITCODE -ne 0) { return $false }
+    $wheel = (($meta -join "`n") | ConvertFrom-Json).urls |
+      Where-Object { $_.packagetype -eq 'bdist_wheel' } | Select-Object -First 1
+    if (-not $wheel) { return $false }
+    $file = Join-Path $dir $wheel.filename
+    & curl.exe -sSfL -o $file $wheel.url
+    if ($LASTEXITCODE -ne 0) { return $false }
+    $hash = (Get-FileHash -Algorithm SHA256 -Path $file).Hash.ToLower()
+    if ($hash -ne "$($wheel.digests.sha256)".ToLower()) { return $false }
+    & $python -m pip install --no-index --quiet $file | Out-Host
+    return ($LASTEXITCODE -eq 0)
+  } catch {
+    return $false
+  } finally {
+    Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
+  }
+}
+
 # ---- 0. 檢查環境 ------------------------------------------------------------
 Say '檢查環境'
 
@@ -101,9 +132,31 @@ if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
 }
 Ok 'git'
 
-# 50 系列（Blackwell）需要 CUDA 12.8 版的 PyTorch
-$cuda = if ($gpuName -match 'RTX\s*50\d\d') { 'cu128' } else { 'cu126' }
-Ok "PyTorch 版本：$cuda"
+# Which PyTorch build. ComfyUI 0.49 warns that performance "will be terrible"
+# with a CUDA build below 13.0 on any card from Turing (compute capability 7.5:
+# RTX 20, GTX 16) on - comfy/model_management.py cuda_version_warning, read
+# 2026-12-18. CUDA 13.x wants a driver of branch 580 or newer (CUDA 13
+# release notes and Compatibility guide, checked 2026-12-18) and no longer builds for
+# Maxwell, Pascal or Volta, so those cards, and older drivers, keep cu126
+# (cu128 on the 50 series, which needs at least that).
+$driver = ''
+try { $driver = "$(& nvidia-smi --query-gpu=driver_version --format=csv,noheader | Select-Object -First 1)".Trim() } catch { }
+$cap = ''
+try { $cap = "$(& nvidia-smi --query-gpu=compute_cap --format=csv,noheader | Select-Object -First 1)".Trim() } catch { }
+$driverMajor = 0
+if ($driver -match '^(\d+)\.') { $driverMajor = [int]$Matches[1] }
+$turing = $false
+if ($cap -match '^(\d+)\.(\d+)$') { $turing = ([int]$Matches[1] * 10 + [int]$Matches[2]) -ge 75 }
+elseif ($gpuName -match 'RTX|GTX\s*16') { $turing = $true }   # an old nvidia-smi without compute_cap
+if ($turing -and $driverMajor -ge 580) { $cuda = 'cu130' }
+elseif ($gpuName -match 'RTX\s*50\d\d') { $cuda = 'cu128' }
+else { $cuda = 'cu126' }
+$driverShown = if ($driver) { $driver } else { '（看不出來）' }
+Ok "PyTorch 版本：$cuda（顯卡驅動 $driverShown）"
+if ($turing -and $cuda -ne 'cu130') {
+  Warn "顯卡驅動是 ${driverShown} 版。更新到 580 版以上再重跑這個安裝，PyTorch 會換成 CUDA 13 版，"
+  Warn 'ComfyUI 說舊版會慢很多。驅動下載：https://www.nvidia.com/download/index.aspx'
+}
 
 # A free-space read must never abort the install, and Get-PSDrive throws on
 # UNC paths (where there is no drive letter to ask about).
@@ -128,7 +181,31 @@ $vpy = "$root\venv\Scripts\python.exe"
 # Desktop. Invoked this way, the whole tree can be dragged anywhere.
 if (-not (Test-Path $vpy)) { Die 'venv 建立失敗，$root\venv\Scripts\python.exe 不存在。' }
 & $vpy -m pip install --upgrade pip --quiet
+# Judged by the version it ends up with, not the exit code: an old pip that
+# cannot reach PyPI keeps the pip it has and still exits 0 (seen 2026-12-18).
+$pipVer = "$(& $vpy -c 'import pip; print(pip.__version__)' | Select-Object -First 1)".Trim()
+$pipOld = $true
+if ($pipVer -match '^(\d+)\.(\d+)') { $pipOld = ([int]$Matches[1] * 100 + [int]$Matches[2]) -lt 2402 }
+if ($pipOld) {
+  Warn "pip 是 ${pipVer} 版，更新不了，多半是連不上網路。防毒軟體（例如 Norton）在檢查加密連線時常會這樣，改用 Windows 內建的 curl 下載新版 pip"
+  if (-not (Install-PipWithCurl $vpy)) {
+    Die @(
+      'pip 還是連不上網路，沒辦法下載。',
+      '請確認網路正常；有裝防毒軟體的話，可以先暫時關掉它的「網頁防護／加密連線檢查」，再重跑這個腳本。'
+    )
+  }
+}
 Ok 'venv 就緒'
+
+# A venv from an earlier run may hold a PyTorch built for another CUDA version
+# (or the CPU-only one from PyPI), and pip keeps any "torch" it already has.
+# Take it out first so the build chosen above is the one that goes in. Read
+# from the package list rather than by importing torch, which never fails.
+$haveTorch = "$(& $vpy -c "import importlib.metadata as m; d=[x.version for x in m.distributions() if (x.metadata['Name'] or '').lower()=='torch']; print(d[0] if d else '')" | Select-Object -First 1)".Trim()
+if ($haveTorch -and $haveTorch -notlike "*+$cuda") {
+  Warn "已經裝的 PyTorch 是 ${haveTorch}，換成 $cuda 版"
+  & $vpy -m pip uninstall -y torch torchvision torchaudio
+}
 
 Say "安裝 PyTorch（$cuda，約 2~3GB，會等一下）"
 & $vpy -m pip install torch torchvision torchaudio --index-url "https://download.pytorch.org/whl/$cuda"
@@ -190,13 +267,14 @@ if ($SkipModels) {
 
 # ---- 4. 設定檔 -------------------------------------------------------------
 Say '寫入設定'
-$comfyArgs = if ($vramGB -lt 12) { '--lowvram' } elseif ($vramGB -lt 20) { '--normalvram' } else { '' }
+# COMFY_ARGS stays empty on every card: ComfyUI 0.16+ manages VRAM itself
+# (Dynamic VRAM). --lowvram does nothing there, and --novram would turn it off.
 if (-not (Test-Path "$root\.env")) {
   $envLines = @(
     "MODEL=$Model",
     'LIGHTNING=true',
     'LORAS=',
-    "COMFY_ARGS=$comfyArgs"
+    'COMFY_ARGS='
   )
   # Explicitly BOM-less: PowerShell 5.1's -Encoding UTF8 adds a BOM, which would
   # end up glued to the first key name when .env is read back.

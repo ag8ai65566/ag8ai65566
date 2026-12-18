@@ -688,54 +688,128 @@ async def gpu_info() -> dict:
     ]
     gpus = [d for d in devices if d["type"] == "cuda"] or devices
     total = max((d["vram_total"] for d in gpus), default=0)
+    system = stats.get("system") or {}
+    args = comfy_launch_args(system)
     return {
         "ok": True,
         "devices": devices,
         "vram_total": total,
         "vram_gb": round(total / 1024**3, 1) if total else 0,
-        "ram_total": (stats.get("system") or {}).get("ram_total") or 0,
-        "comfy_version": (stats.get("system") or {}).get("comfyui_version", ""),
+        "ram_total": system.get("ram_total") or 0,
+        "comfy_version": system.get("comfyui_version", ""),
+        "torch_version": system.get("pytorch_version", ""),
+        "comfy_args": args,
+        "dynamic_vram": dynamic_vram(system, devices, args),
     }
 
 
-def vram_advice_generic(need_gb: int, vram_gb: float) -> dict:
+# -- VRAM advice -------------------------------------------------------------
+#
+# Since ComfyUI 0.16.0 ("Default comfy to DynamicVram mode", #12658,
+# 2026-02-28) an NVIDIA card runs with Dynamic VRAM by default: the weights
+# that do not fit stay in system memory and are brought to the card as they
+# are needed, with no flag at all. --lowvram does nothing then (its own help
+# has said so since 0.22.0), and --novram, --highvram, --gpu-only, --cpu and
+# --disable-dynamic-vram switch the whole thing off: comfy/cli_args.py
+# enables_dynamic_vram(). main.py's dynamic_vram_supported() also wants an
+# NVIDIA card (or ROCm 7.14+) and PyTorch 2.8 or later. Read in ComfyUI
+# 0.49.0-26's source and its git history, 2026-12-18.
+#
+# What cannot be seen from outside is whether comfy-aimdo itself loaded; when
+# it does not, ComfyUI falls back and prints so in its own window.
+DYNAMIC_VRAM_SINCE = (0, 16, 0)
+DYNAMIC_VRAM_TORCH = (2, 8)
+DYNAMIC_VRAM_OFF = ("--novram", "--highvram", "--gpu-only", "--cpu", "--disable-dynamic-vram")
+
+
+def comfy_launch_args(system: dict) -> list[str]:
+    """ComfyUI's own command line, without the program, --listen and --port.
+
+    It says what ComfyUI is really running with; .env only says what this app
+    would start it with, and ComfyUI may have been started by hand.
+    """
+    out: list[str] = []
+    skip = False
+    for a in list(system.get("argv") or [])[1:]:
+        a = str(a)
+        if skip:
+            skip = False
+        elif a in ("--listen", "--port"):
+            skip = True
+        elif not a.startswith(("--listen=", "--port=")):
+            out.append(a)
+    return out
+
+
+def _version(text: object) -> tuple[int, ...]:
+    """(0, 49, 0) from "0.49.0", (2, 14, 1) from "2.14.1+cu130"; () when unreadable."""
+    m = re.match(r"\s*v?(\d+(?:\.\d+)*)", str(text or ""))
+    return tuple(int(n) for n in m.group(1).split(".")) if m else ()
+
+
+def dynamic_vram(system: dict, devices: list[dict], args: list[str]) -> str:
+    """Whether ComfyUI manages VRAM itself, as far as /system_stats can tell.
+
+    "on"; "flag" when a launch flag turned it off; "old" when ComfyUI or
+    PyTorch is too old for it; "unknown" for anything else (no NVIDIA card,
+    an AMD build, versions that do not parse).
+    """
+    if "--enable-dynamic-vram" in args:
+        return "on"
+    if any(a in DYNAMIC_VRAM_OFF for a in args):
+        return "flag"
+    torch_v = str(system.get("pytorch_version") or "")
+    if not any(d.get("type") == "cuda" for d in devices) or re.search(r"rocm|hip", torch_v, re.I):
+        return "unknown"
+    comfy, torch_n = _version(system.get("comfyui_version")), _version(torch_v)
+    if not comfy or not torch_n:
+        return "unknown"
+    return "on" if comfy >= DYNAMIC_VRAM_SINCE and torch_n[:2] >= DYNAMIC_VRAM_TORCH else "old"
+
+
+def _vram_advice(need_gb: float, vram_gb: float, unknown: str, gpu: dict | None) -> dict:
+    """Advisory only, for any model kind. Never used to block a job."""
+    if not vram_gb:
+        return {"level": "unknown", "text": unknown, "flags": ""}
+    if vram_gb + 0.5 >= need_gb:
+        return {"level": "ok", "text": f"你的 {vram_gb}GB 夠跑這個模型。", "flags": ""}
+    gpu = gpu or {}
+    level = "tight" if vram_gb / need_gb >= 0.45 else "very_tight"
+    head = f"這個模型建議 {need_gb}GB，你有 {vram_gb}GB。**還是跑得動**"
+    state = gpu.get("dynamic_vram")
+    if state == "on":
+        slow = ("會慢一些，缺得越多越慢" if level == "tight"
+                else "缺很多，會慢很多，系統記憶體也要夠大")
+        return {"level": level, "flags": "", "text": (
+            f"{head} —— ComfyUI 會自動把放不下的部分留在系統記憶體，邊算邊搬進顯卡，"
+            f"**不用加任何啟動參數**。{slow}。")}
+    if state == "flag":
+        off = " ".join(a for a in gpu.get("comfy_args") or [] if a in DYNAMIC_VRAM_OFF)
+        return {"level": level, "flags": "", "text": (
+            f"{head}，但 ComfyUI 啟動參數裡的 {off} 會關掉 ComfyUI 的自動顯存管理"
+            "（放不下的部分自動留在系統記憶體）。建議到「設定」分頁，把它從「ComfyUI 啟動參數」拿掉，"
+            "再重開 ComfyUI。")}
+    # Older ComfyUI or PyTorch, or not an NVIDIA card: the old flags still matter.
+    flags = "--lowvram" if level == "tight" else "--novram"
+    how_slow = "慢 2～4 倍" if level == "tight" else "慢 5 倍以上"
+    text = f"{head} —— ComfyUI 會把權重換到系統記憶體，大約{how_slow}。"
+    if state == "old":
+        text += (f"你的 ComfyUI（{gpu.get('comfy_version') or '?'}）或 PyTorch（{gpu.get('torch_version') or '?'}）"
+                 "太舊，還沒有自動顯存管理，更新之後就不用加參數。在那之前，")
+    text += f"建議到「設定」分頁的「ComfyUI 啟動參數」填 {flags}，再重開 ComfyUI。"
+    return {"level": level, "flags": flags, "text": text}
+
+
+def vram_advice_generic(need_gb: int, vram_gb: float, gpu: dict | None = None) -> dict:
     """Advisory only, for any model kind. Never used to block a job."""
     note = (f"建議 {need_gb}GB 顯存。低於這個數字仍然跑得動 —— "
             "ComfyUI 會把權重換到系統記憶體，只是慢很多。")
-    if not vram_gb:
-        return {"level": "unknown", "text": note, "flags": ""}
-    if vram_gb + 0.5 >= need_gb:
-        return {"level": "ok", "text": f"你的 {vram_gb}GB 夠跑這個模型。", "flags": ""}
-    ratio = vram_gb / need_gb
-    flags = "--lowvram" if ratio >= 0.45 else "--novram"
-    how_slow = "慢 2～4 倍" if ratio >= 0.45 else "慢 5 倍以上"
-    return {
-        "level": "tight" if ratio >= 0.45 else "very_tight",
-        "text": (f"這個模型建議 {need_gb}GB，你有 {vram_gb}GB。"
-                 f"**還是跑得動** —— ComfyUI 會把權重換到系統記憶體，大約{how_slow}。"
-                 f"建議在 .env 加 COMFY_ARGS={flags} 再重啟。"),
-        "flags": flags,
-    }
+    return _vram_advice(need_gb, vram_gb, note, gpu)
 
 
-def vram_advice(model: registry.ModelDef, vram_gb: float) -> dict:
+def vram_advice(model: registry.ModelDef, vram_gb: float, gpu: dict | None = None) -> dict:
     """Advisory only. Never used to block a job."""
-    if not vram_gb:
-        return {"level": "unknown", "text": model.vram_note, "flags": ""}
-    if vram_gb + 0.5 >= model.vram_gb:
-        return {"level": "ok", "text": f"你的 {vram_gb}GB 夠跑這個模型。", "flags": ""}
-    ratio = vram_gb / model.vram_gb
-    flags = "--lowvram" if ratio >= 0.45 else "--novram"
-    how_slow = "慢 2～4 倍" if ratio >= 0.45 else "慢 5 倍以上"
-    return {
-        "level": "tight" if ratio >= 0.45 else "very_tight",
-        "text": (
-            f"這個模型建議 {model.vram_gb}GB，你有 {vram_gb}GB。"
-            f"**還是跑得動** —— ComfyUI 會把權重換到系統記憶體，大約{how_slow}。"
-            f"建議在 .env 加 COMFY_ARGS={flags} 再重啟。"
-        ),
-        "flags": flags,
-    }
+    return _vram_advice(model.vram_gb, vram_gb, model.vram_note, gpu)
 
 
 # -- generation --------------------------------------------------------------
@@ -956,7 +1030,7 @@ async def list_models() -> JSONResponse:
                 "runnable": model.runnable,
                 "vram_gb": model.vram_gb,
                 "vram_note": model.vram_note,
-                "vram_advice": vram_advice(model, vram),
+                "vram_advice": vram_advice(model, vram, gpu),
                 "download_bytes": model.download_bytes,
                 "tiers": list(model.tiers),
                 "default_tier": config.default_tier(model),
@@ -1753,7 +1827,7 @@ async def image_models() -> JSONResponse:
                 "label": model.label,
                 "short": registry.short_label(model.label),
                 "vram_gb": model.vram_gb,
-                "vram_advice": vram_advice_generic(model.vram_gb, vram),
+                "vram_advice": vram_advice_generic(model.vram_gb, vram, gpu),
                 "download_bytes": model.download_bytes,
                 "steps": model.steps,
                 "cfg": model.cfg,
@@ -6107,17 +6181,7 @@ async def _selftest_env() -> dict:
     _, v_total, _, r_total = selftest.memory_in_use(stats)
     devices = stats.get("devices") or []
     gpus = [d for d in devices if d.get("type") == "cuda"] or devices
-    # ComfyUI's own argv says what it is really running with; .env only says
-    # what this app would start it with, and ComfyUI may have been started by hand.
-    argv, args = list(system.get("argv") or [])[1:], []
-    skip = False
-    for a in argv:
-        if skip:
-            skip = False
-        elif a in ("--listen", "--port"):
-            skip = True
-        else:
-            args.append(a)
+    argv, args = list(system.get("argv") or [])[1:], comfy_launch_args(system)
     env.update({
         "gpu": str((gpus[0] if gpus else {}).get("name", "")).split(" : ")[0].replace("cuda:0 ", ""),
         "vram_gb": selftest.gib(v_total), "ram_gb": selftest.gib(r_total),

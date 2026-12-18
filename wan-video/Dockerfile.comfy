@@ -38,5 +38,5 @@ RUN pip install --no-cache-dir sageattention || \
 WORKDIR /opt/ComfyUI
 EXPOSE 8188
 # models/ and output/ are bind-mounted by docker-compose; see COMFY_ARGS in .env
-# for per-GPU flags such as --lowvram.
+# for extra flags. VRAM needs none: ComfyUI manages it itself (Dynamic VRAM).
 CMD ["sh", "-c", "python main.py --listen 0.0.0.0 --port 8188 ${COMFY_ARGS}"]

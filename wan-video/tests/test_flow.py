@@ -42,6 +42,28 @@ def section(name: str) -> None:
     print(f"\n[{name}]")
 
 
+def remove_tree(path: Path) -> None:
+    """shutil.rmtree that also takes read-only files.
+
+    git writes its objects read-only, and Windows refuses to delete a
+    read-only file, so the second run of this suite on Windows died at its
+    very first line, clearing the git test's clone left by the first.
+    """
+    import shutil
+    import stat
+
+    def clear_and_retry(func, name, _exc) -> None:
+        os.chmod(name, stat.S_IWRITE)
+        func(name)
+
+    if not path.exists():
+        return
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=clear_and_retry)
+    else:
+        shutil.rmtree(path, onerror=clear_and_retry)
+
+
 async def start(app: web.Application) -> tuple[web.AppRunner, str]:
     runner = web.AppRunner(app)
     await runner.setup()
@@ -3915,7 +3937,7 @@ async def test_settings_and_updates() -> None:
         check(True, "git not installed here; skipping the pull test")
     else:
         base = TMP / "gitpull"
-        shutil.rmtree(base, ignore_errors=True)
+        remove_tree(base)
         origin, clone = base / "origin", base / "clone"
         origin.mkdir(parents=True)
         run = lambda cwd, *a: subprocess.run(["git", "-C", str(cwd), *a],  # noqa: E731
@@ -11190,11 +11212,150 @@ def test_vram_advice() -> None:
     check(server.vram_advice(hy, 10)["level"] == "ok", "10GB card on the 10GB model is ok")
     check(server.vram_advice(wan, 0)["level"] == "unknown", "no reading -> unknown, not a block")
 
+    # ComfyUI 0.16+ on an NVIDIA card manages VRAM itself (Dynamic VRAM):
+    # --lowvram does nothing there and --novram turns the whole thing off, so
+    # the advice depends on what ComfyUI itself reports in /system_stats.
+    nvidia = [{"type": "cuda", "name": "cuda:0 NVIDIA GeForce RTX 3080 : cudaMallocAsync"}]
+
+    def gpu(version="0.49.0", torch="2.14.1+cu130", args=(), devices=None) -> dict:
+        system = {"comfyui_version": version, "pytorch_version": torch,
+                  "argv": ["main.py", "--listen", "127.0.0.1", "--port", "8188", *args]}
+        launch = server.comfy_launch_args(system)
+        return {"comfy_version": version, "torch_version": torch, "comfy_args": launch,
+                "dynamic_vram": server.dynamic_vram(system, nvidia if devices is None else devices, launch)}
+
+    check(gpu()["comfy_args"] == [], "--listen, --port and their values are not counted as launch flags")
+    check(server.comfy_launch_args({"argv": ["main.py", "--port=8188", "--lowvram"]}) == ["--lowvram"],
+          "…in either spelling")
+    check(server.comfy_launch_args({}) == [], "no argv reported -> no flags")
+    check(gpu()["dynamic_vram"] == "on", "ComfyUI 0.49 + PyTorch 2.14 on NVIDIA: Dynamic VRAM is on")
+    check(gpu(args=("--lowvram",))["dynamic_vram"] == "on", "--lowvram does not turn it off")
+    check(gpu(args=("--normalvram",))["dynamic_vram"] == "on", "--normalvram does not turn it off either")
+    for flag in ("--novram", "--highvram", "--gpu-only", "--cpu", "--disable-dynamic-vram"):
+        check(gpu(args=(flag,))["dynamic_vram"] == "flag", f"{flag} turns it off")
+    check(gpu(args=("--novram", "--enable-dynamic-vram"))["dynamic_vram"] == "on",
+          "--enable-dynamic-vram wins over everything, as in ComfyUI")
+    check(gpu(version="0.16.0")["dynamic_vram"] == "on", "0.16.0 is the first release with it on by default")
+    check(gpu(version="0.15.3")["dynamic_vram"] == "old", "an older ComfyUI has no Dynamic VRAM")
+    check(gpu(torch="2.7.1+cu126")["dynamic_vram"] == "old", "PyTorch before 2.8 has none either")
+    check(gpu(torch="2.9.1+rocm6.4")["dynamic_vram"] == "unknown", "an AMD build cannot be told from outside")
+    check(gpu(devices=[{"type": "cpu"}])["dynamic_vram"] == "unknown", "no CUDA device -> unknown")
+    check(gpu(version="fake-0.33.0")["dynamic_vram"] == "unknown", "an unreadable version -> unknown")
+
+    on = server.vram_advice(wan, 12, gpu())
+    check(on["level"] == "tight" and on["flags"] == "", f"Dynamic VRAM: no flag to add ({on['flags']!r})")
+    check("不用加任何啟動參數" in on["text"] and "--" not in on["text"],
+          "…and the advice says so without naming any flag")
+    dire_on = server.vram_advice(wan, 8, gpu())
+    check(dire_on["level"] == "very_tight" and dire_on["flags"] == "" and "--novram" not in dire_on["text"],
+          "a very small card is never told to add --novram, which would turn Dynamic VRAM off")
+    still = server.vram_advice(wan, 12, gpu(args=("--lowvram",)))
+    check(still["flags"] == "" and "不用加" in still["text"], "a leftover --lowvram changes nothing")
+    off = server.vram_advice(wan, 8, gpu(args=("--novram",)))
+    check(off["flags"] == "" and "--novram" in off["text"] and "拿掉" in off["text"] and "設定" in off["text"],
+          "--novram in the launch flags: told to take it out, and where")
+    old = server.vram_advice(wan, 12, gpu(version="0.15.0"))
+    check(old["flags"] == "--lowvram" and "0.15.0" in old["text"] and "更新" in old["text"],
+          "an old ComfyUI still gets --lowvram, and is told an update removes the need")
+    check(server.vram_advice(wan, 8, gpu(version="0.15.0"))["flags"] == "--novram",
+          "…and --novram when far short, as before")
+    check(".env" not in old["text"] and "設定" in old["text"],
+          "the advice points at the Settings tab, not at editing .env by hand")
+    check(server.vram_advice(wan, 24, gpu(args=("--novram",)))["level"] == "ok", "a card that fits needs no advice")
+    generic = server.vram_advice_generic(24, 12, gpu())
+    check(generic["flags"] == "" and "不用加任何啟動參數" in generic["text"], "image models get the same advice")
+
     # The whole point: advice is never a refusal.
     for gb_ in (0, 4, 8, 12, 24, 48):
-        a = server.vram_advice(wan, gb_)
-        check("不能" not in a["text"] and "無法" not in a["text"],
-              f"advice at {gb_}GB never says it cannot run")
+        for g in (None, gpu(), gpu(args=("--novram",)), gpu(version="0.15.0")):
+            a = server.vram_advice(wan, gb_, g)
+            check("不能" not in a["text"] and "無法" not in a["text"],
+                  f"advice at {gb_}GB never says it cannot run ({(g or {}).get('dynamic_vram')})")
+
+
+def test_setup_pytorch_and_pip() -> None:
+    """The install scripts pick the PyTorch build the card and driver can use,
+    write no VRAM flag, and get past antivirus that inspects HTTPS.
+
+    ComfyUI 0.49 calls performance with a CUDA build below 13.0 "terrible" on
+    Turing and newer; CUDA 13 wants a driver of branch 580 or newer and does
+    not build for older cards. An old pip (before 24.2) behind Norton cannot
+    verify any certificate, and still exits 0 from `pip install --upgrade pip`.
+    """
+    import shutil
+    import subprocess
+
+    section("setup: PyTorch build, pip, COMFY_ARGS")
+    win = (ROOT / "setup-windows.ps1").read_bytes().decode("utf-8-sig").replace("\r\n", "\n")
+    lin = (ROOT / "setup-linux.sh").read_text(encoding="utf-8").replace("\r\n", "\n")
+    for name, body in (("setup-windows.ps1", win), ("setup-linux.sh", lin)):
+        code = [l for l in body.split("\n") if not l.lstrip().startswith("#")]
+        flags = [l.strip() for l in code if re.search(r"--(low|normal|no|high)vram", l)]
+        check(not flags, f"{name} writes no VRAM flag into COMFY_ARGS ({flags})")
+        check(any(l.strip() == "COMFY_ARGS=" or l.strip() == "'COMFY_ARGS='" for l in code),
+              f"{name} leaves COMFY_ARGS empty")
+        check("cu130" in body and "580" in body, f"{name} knows cu130 and its driver floor")
+        check("uninstall -y torch torchvision torchaudio" in body,
+              f"{name} swaps out a PyTorch built for another CUDA version")
+    check("DRIVER_MAJOR >= 580" in lin and ">= 75" in lin, "setup-linux.sh: cu130 needs driver 580+ and Turing+")
+
+    pip_at = win.index("-m pip install --upgrade pip")
+    after = win[pip_at:win.index("Ok 'venv", pip_at)]
+    check("pip.__version__" in after and "Install-PipWithCurl" in after,
+          "setup-windows.ps1 judges the pip upgrade by the version it got, then falls back to curl")
+    check("LASTEXITCODE" not in after.split("Install-PipWithCurl")[0],
+          "…not by the exit code, which is 0 even when the upgrade could not connect")
+    fn = win[win.index("function Install-PipWithCurl"):win.index("# ---- 0.")]
+    check("sha256" in fn and "Get-FileHash" in fn, "the pip fetched with curl is checked against PyPI's hash")
+    check("--no-index" in fn, "…and installed from the file alone")
+
+    pwsh = shutil.which("pwsh") or shutil.which("powershell")
+    if not pwsh:
+        check(True, "PowerShell not installed here; skipping the run of the PyTorch choice")
+        return
+    # The real block out of the real script, with nvidia-smi stubbed by a
+    # function (which PowerShell finds before any program on PATH).
+    block = win[win.index("$driver = ''"):win.index("# A free-space read")]
+    cases = [
+        # card, driver, compute_cap answer, expected build
+        ("NVIDIA GeForce RTX 3080", "610.88", "8.6", "cu130"),
+        ("NVIDIA GeForce RTX 3080", "572.16", "8.6", "cu126"),
+        ("NVIDIA GeForce RTX 5090", "575.00", "12.0", "cu128"),
+        ("NVIDIA GeForce RTX 5090", "590.10", "12.0", "cu130"),
+        ("NVIDIA GeForce GTX 1080", "610.88", "6.1", "cu126"),
+        ("NVIDIA GeForce GTX 1660", "581.00", 'Field "compute_cap" is not a valid field to query.', "cu130"),
+        ("NVIDIA GeForce GTX 1070", "581.00", 'Field "compute_cap" is not a valid field to query.', "cu126"),
+        ("NVIDIA GeForce RTX 3080", "", "", "cu126"),
+    ]
+    lines = ["$ErrorActionPreference = 'Stop'",
+             "function Ok($m) { }", "function Warn($m) { Write-Host \"WARN $m\" }"]
+    for n, (card, driver, cap, _) in enumerate(cases):
+        cap_ps = cap.replace("'", "''")
+        lines += [
+            "function nvidia-smi { param([Parameter(ValueFromRemainingArguments = $true)]$rest) "
+            f"if (\"$rest\" -match 'driver_version') {{ '{driver}' }} else {{ '{cap_ps}' }} }}",
+            f"$gpuName = '{card}'",
+            block,
+            f"Write-Host \"CASE{n}=$cuda\"",
+        ]
+    work = TMP / "setup-torch"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True)
+    path = work / "choice.ps1"
+    # With a BOM, or Windows PowerShell 5.1 reads the Chinese in the block as ANSI.
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8-sig")
+    done = subprocess.run([pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(path)],
+                          capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+    out = done.stdout + done.stderr
+    for n, (card, driver, cap, want) in enumerate(cases):
+        got = re.search(rf"CASE{n}=(\S+)", out)
+        check(bool(got) and got.group(1) == want,
+              f"{card}, driver {driver or '(none)'}, compute_cap {cap[:8] or '(none)'}: {want} "
+              f"({got.group(1) if got else out.strip()[-120:]})")
+    # Two lines each for the three Turing+ cases left below cu130; none for
+    # the GTX 10 cards, which a new driver would not help.
+    check(out.count("WARN ") == 6, f"Turing+ cards on an old driver, and only they, are told to update it "
+                                   f"({out.count('WARN ')} lines)")
 
 
 # -- CivitAI -----------------------------------------------------------------
@@ -11437,10 +11598,7 @@ async def main() -> int:
     live = "--live" in sys.argv
     # Previous runs leave models, outputs and history behind; without this the
     # suite passes or fails depending on what ran before it.
-    if TMP.exists():
-        import shutil
-
-        shutil.rmtree(TMP)
+    remove_tree(TMP)
     TMP.mkdir(parents=True, exist_ok=True)
     test_registry()
     test_dimensions()
@@ -11524,6 +11682,7 @@ async def main() -> int:
     test_powershell_scripts_parse()
     test_windows_script_encoding()
     test_git_stderr_is_not_an_error()
+    test_setup_pytorch_and_pip()
     test_update_script_is_atomic()
     test_move_to_drive()
     await test_watcher()
