@@ -9,10 +9,15 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+# How many records the list holds. Past this the oldest are taken off the list
+# - not off the disk: see `_trim`.
 MAX_HISTORY = 2000
+# Jobs still in progress are never taken off the list, whatever their age.
+ACTIVE = ("queued", "running", "detached")
 VIDEO_SUFFIXES = {".mp4", ".webm", ".gif"}
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg"}
 # .webp is genuinely ambiguous: SaveAnimatedWEBP is the video fallback on
@@ -75,6 +80,10 @@ class Library:
         self.inbox = inbox_dir
         self.records: dict[str, Record] = {}
         self.order: list[str] = []
+        # Job ids something else still points at - a short drama's shots - so
+        # they are never trimmed or cleared away. Set by the server; None means
+        # nothing outside the library refers to its records.
+        self.in_use: Callable[[], set[str]] | None = None
 
     # -- persistence ---------------------------------------------------------
 
@@ -120,11 +129,77 @@ class Library:
         ]
         tmp = self.index.with_suffix(".tmp")
         tmp.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
-        tmp.replace(self.index)
+        # Windows refuses to replace a file another program has open, and a
+        # virus scanner opens every file that was just written. The lock lasts
+        # a moment; an error here used to end the job worker for good.
+        for wait in (0.05, 0.2, 0.5, 1.0, 0):
+            try:
+                tmp.replace(self.index)
+                return
+            except PermissionError:
+                if not wait:
+                    raise
+                time.sleep(wait)
+
+    def _protected(self) -> set[str] | None:
+        """Ids that must stay, or None when that cannot be worked out."""
+        if self.in_use is None:
+            return set()
+        try:
+            return set(self.in_use())
+        except Exception:  # noqa: BLE001 - unknown means keep everything
+            return None
 
     def _trim(self) -> None:
-        while len(self.order) > MAX_HISTORY:
-            self.delete(self.order[0], persist=False)
+        """Keep the list to MAX_HISTORY records, oldest off first.
+
+        Taking a record off the list leaves its files where they are. This used
+        to delete them - starred work, and keyframes a short drama had accepted,
+        included - silently, one file for every new job past 2000, and a single
+        400-cell experiment gets there quickly. A file the list no longer knows
+        is what "清孤兒檔" offers to delete, which is a choice the user makes.
+
+        Starred records, records something still uses, and unfinished jobs are
+        never taken off. If none of the old ones can go, the list stays longer.
+        """
+        excess = len(self.order) - MAX_HISTORY
+        if excess <= 0:
+            return
+        keep = self._protected()
+        if keep is None:
+            return
+        for job_id in list(self.order):
+            if excess <= 0:
+                break
+            record = self.records.get(job_id)
+            if record is not None and (record.starred or job_id in keep
+                                       or record.status in ACTIVE):
+                continue
+            self.forget(job_id)
+            excess -= 1
+
+    def forget(self, job_id: str) -> bool:
+        """Take a record off the list, keeping its output files on disk.
+
+        The thumbnail and the image-to-image source copy go with it: both exist
+        only to serve the record, and nothing could reach them afterwards.
+        """
+        record = self.records.pop(job_id, None)
+        if job_id in self.order:
+            self.order.remove(job_id)
+        if record is None:
+            return False
+        extras = []
+        if record.thumb:
+            extras.append(self.thumbs / record.thumb)
+        if self.inbox is not None and record.source_name:
+            extras.append(self.inbox / f"{record.id}.png")
+        for path in extras:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return True
 
     # -- records -------------------------------------------------------------
 
@@ -178,10 +253,18 @@ class Library:
         return True
 
     def clear(self, keep_starred: bool = True) -> int:
+        # A short drama's accepted keyframes and clips are part of a project the
+        # user is still working on, not loose gallery output: emptying the
+        # gallery must not empty their shots too.
+        keep = self._protected()
+        if keep is None:
+            raise RuntimeError("讀不到短劇專案用了哪些成品，為了不刪錯，這次沒有清。")
         removed = 0
         for job_id in list(self.order):
             record = self.records.get(job_id)
             if keep_starred and record and record.starred:
+                continue
+            if job_id in keep or (record and record.status in ACTIVE):
                 continue
             removed += bool(self.delete(job_id, persist=False))
         self.save()

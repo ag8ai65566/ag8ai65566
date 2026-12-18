@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import inspect as pyinspect  # `inspect` is an endpoint below
 import io
 import json
 import os
@@ -20,6 +21,7 @@ import random
 import re
 import shutil
 import subprocess
+import sys
 import time
 import traceback
 import uuid
@@ -46,6 +48,7 @@ import inspect_image
 import kaloscope
 import library
 import localonly
+import mangaread
 import pagelayout
 import posebook
 import promptbook
@@ -72,6 +75,7 @@ import workflow
 import comfy_client
 import comfyboot
 from comfy_client import ComfyClient, ComfyError
+import fastapi.params
 from fastapi import Body, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -197,7 +201,7 @@ async def startup() -> None:
     # is cached; drop that cache or the new model looks uninstalled.
     models.on_change = client.invalidate
     models.start()
-    app.state.worker = asyncio.create_task(worker())
+    _start_worker()
     app.state.reattacher = asyncio.create_task(reattacher())
     app.state.cloud_keeper = asyncio.create_task(cloud_keeper())
 
@@ -288,8 +292,43 @@ async def worker() -> None:
             if record.status != "detached":
                 record.finished = time.time()
             running.discard(job_id)
-            lib.save()
+            _save_library()
             queue.task_done()
+
+
+def _save_library() -> bool:
+    """Save the job list; on failure say so and carry on.
+
+    Called where an exception would end the job worker. There is one worker
+    and nothing restarted it, so a single failed save - a virus scanner
+    holding the file, a full disk - left every later job at "排隊中" for good.
+    What is not saved now is saved by the next job.
+    """
+    try:
+        lib.save()
+        return True
+    except Exception:  # noqa: BLE001
+        traceback.print_exc()
+        return False
+
+
+def _start_worker() -> asyncio.Task:
+    task = asyncio.create_task(worker())
+    task.add_done_callback(_worker_stopped)
+    app.state.worker = task
+    return task
+
+
+def _worker_stopped(task: asyncio.Task) -> None:
+    """Start a new worker if the old one died. A cancelled one was meant to stop."""
+    if task.cancelled():
+        return
+    exc = task.exception()
+    print(f"job worker stopped ({type(exc).__name__}: {exc}); starting a new one",
+          file=sys.stderr)
+    if exc is not None:
+        traceback.print_exception(exc)
+    _start_worker()
 
 
 async def reattacher() -> None:
@@ -359,6 +398,34 @@ PHASE_BY_CLASS = {
 # Sampling is most of the work but not all of it, so its own 0-100% is mapped
 # into this range instead of reaching 1.0.
 SAMPLING_CEILING = 0.85
+
+# Each sampler reports its own 0-100%. Wan 2.2 14B runs two in a row (the
+# high-noise expert, then the low-noise one), so the bar filled to 85%, fell
+# back to 0 and filled again - seen on the RTX 3080 on 2026-12-18, where the
+# second half of a 268 s job sat under a bar that had just gone backwards.
+SAMPLER_CLASSES = frozenset({"KSampler", "KSamplerAdvanced", "SamplerCustom",
+                             "SamplerCustomAdvanced"})
+
+
+class _Stages:
+    """Per-sampler progress as one fraction of all the sampling in a graph."""
+
+    def __init__(self, graph: dict):
+        self.graph = graph or {}
+        self.total = max(1, sum(1 for node in self.graph.values()
+                                if str((node or {}).get("class_type") or "") in SAMPLER_CLASSES))
+        self.seen: list[str] = []
+
+    def started(self, node_id: str) -> None:
+        node = self.graph.get(node_id) or {}
+        if str(node.get("class_type") or "") in SAMPLER_CLASSES and node_id not in self.seen:
+            self.seen.append(node_id)
+
+    def fraction(self, value: float) -> float:
+        # A sampler ComfyUI had cached never starts, so the count can come up
+        # short; that only makes the bar slower, never makes it go back.
+        done = min(max(len(self.seen) - 1, 0), self.total - 1)
+        return (done + min(max(value, 0.0), 1.0)) / self.total
 
 
 def _phase_for(graph: dict, node_id: str) -> tuple[str, float] | None:
@@ -606,11 +673,15 @@ async def run_job(record: library.Record, image_bytes: bytes,
 
     # Sampling never claims the whole bar: there is a decode and an encode
     # after it, and on a small card the decode is the longest part.
+    stages = _Stages(graph)
+
     def progress(value: float) -> None:
-        record._progress = min(value, 1.0) * SAMPLING_CEILING
-        record.message = f"生成中 {value * 100:.0f}%"
+        share = stages.fraction(value)
+        record._progress = max(getattr(record, "_progress", 0.0) or 0.0, share * SAMPLING_CEILING)
+        record.message = f"生成中 {share * 100:.0f}%"
 
     def node_started(node_id: str) -> None:
+        stages.started(node_id)
         phase = _phase_for(graph, node_id)
         if not phase:
             return
@@ -629,7 +700,7 @@ async def run_job(record: library.Record, image_bytes: bytes,
         # that will finish whether or not this app is still listening, and
         # this id is the only way back to it - see `_reattach`.
         record.prompt_id = prompt_id
-        lib.save()
+        _save_library()
 
     record.message = "載入模型…（第一次會比較久）"
     files = await comfy().run(graph, on_progress=progress, on_queued=queued,
@@ -980,7 +1051,11 @@ async def star_job(job_id: str, value: bool = Body(True, embed=True)) -> JSONRes
 async def clear_library(keep_starred: bool = Body(True, embed=True)) -> JSONResponse:
     if running:
         raise HTTPException(409, "還有工作在跑，等它跑完或按「中斷」")
-    return JSONResponse({"removed": lib.clear(keep_starred=keep_starred)})
+    try:
+        removed = lib.clear(keep_starred=keep_starred)
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return JSONResponse({"removed": removed})
 
 
 @app.post("/api/library/sweep")
@@ -1769,12 +1844,15 @@ async def run_image_job(record: library.Record) -> None:
     if problems := await comfy().validate(graph):
         raise ComfyError("工作流程與這台 ComfyUI 不相容：\n- " + "\n- ".join(problems))
 
+    stages = _Stages(graph)  # a hires pass or a refiner is a second sampler
+
     def progress(value: float) -> None:
-        record._progress = value
-        record.message = f"生成中 {value * 100:.0f}%"
+        share = stages.fraction(value)
+        record._progress = max(getattr(record, "_progress", 0.0) or 0.0, share)
+        record.message = f"生成中 {share * 100:.0f}%"
 
     record.message = "載入模型…（第一次會比較久）"
-    files = await comfy().run(graph, on_progress=progress)
+    files = await comfy().run(graph, on_progress=progress, on_node=stages.started)
     if not files:
         raise ComfyError("ComfyUI 沒有回傳任何輸出檔案")
 
@@ -2812,6 +2890,41 @@ async def check_prompt(payload: dict) -> JSONResponse:
 DRAMAS = shortdrama.ProjectStore(config.OUTPUT_DIR / ".shortdrama.jsonl")
 
 
+def _drama_job_ids() -> set[str]:
+    """Every job id a short drama's shots point at, attempts and accepted takes.
+
+    Read into a store of its own rather than through DRAMAS: `DRAMAS.load()`
+    swaps every project object, and code holding one across this call - it
+    runs inside `lib.add` - would then save a copy the store no longer has.
+    """
+    # Asked on every new job once the library is full - 400 times in a row
+    # for one experiment - so the answer is kept until the file changes.
+    try:
+        stat = DRAMAS.path.stat()
+        stamp = (str(DRAMAS.path), stat.st_mtime_ns, stat.st_size)
+    except FileNotFoundError:
+        return set()
+    if _DRAMA_IDS_CACHE.get("stamp") == stamp:
+        return set(_DRAMA_IDS_CACHE["ids"])
+    store = shortdrama.ProjectStore(DRAMAS.path)
+    store.load()
+    ids: set[str] = set()
+    for project in store.items.values():
+        for shot in project.shots:
+            for stage in shortdrama.STAGES:
+                ids.update(shot.jobs_for(stage))
+                ids.add(shot.active_for(stage))
+    ids.discard("")
+    _DRAMA_IDS_CACHE.update(stamp=stamp, ids=frozenset(ids))
+    return ids
+
+
+_DRAMA_IDS_CACHE: dict = {}
+
+
+lib.in_use = _drama_job_ids
+
+
 def _drama_installed() -> set[str]:
     if on_cloud():
         # Every model is "installed" for planning purposes: the rented machine
@@ -3274,7 +3387,14 @@ async def _drive_run(project_id: str, run) -> None:
             RUNS.save()
             continue
         submitted.append(job_id)
-        shot = project.shot(task.shot_id)
+        # Read again, here, after the waiting: every poll of the page goes
+        # through `_drama_or_404`, which reloads the store and replaces every
+        # project object. The one fetched before `_wait_for_room` - minutes ago
+        # from the fourth job on - is no longer the one `DRAMAS.save()` writes,
+        # and an id added to it was lost: the clip was in the gallery but not
+        # on its shot. Nothing awaits between this line and the save.
+        project = DRAMAS.get(project_id)
+        shot = project.shot(task.shot_id) if project is not None else None
         if shot is not None:
             attempts = shot.jobs_for(task.stage)
             if job_id not in attempts:
@@ -3418,13 +3538,28 @@ async def _queue_video(payload: dict) -> str:
     if end and (end_path is None or not end_path.is_file()):
         raise HTTPException(400, "採用的結束幀在這一輪開始之後不見了")
 
-    response = await generate(
-        image=_Upload(path),
-        end_image=_Upload(end_path) if end_path else None,
-        prompt=str(payload.get("prompt") or ""),
-        model=str(payload.get("model") or ""),
-        seconds=float(payload.get("seconds") or 0.0), seed=-1)
+    response = await generate(**{
+        # Called as a plain function, an endpoint's `Form("")` defaults arrive
+        # as FastAPI objects, not as "". `lightning.lower()` on one is what
+        # made every video of an episode run fail; resolve them all, so a
+        # parameter added to /api/generate later cannot do it again.
+        **_form_defaults(generate),
+        "image": _Upload(path),
+        "end_image": _Upload(end_path) if end_path else None,
+        "prompt": str(payload.get("prompt") or ""),
+        "model": str(payload.get("model") or ""),
+        "seconds": float(payload.get("seconds") or 0.0), "seed": -1})
     return json.loads(bytes(response.body))["id"]
+
+
+def _form_defaults(endpoint) -> dict:
+    """The plain default of every `Form(...)` parameter of an endpoint."""
+    out = {}
+    for name, param in pyinspect.signature(endpoint).parameters.items():
+        default = param.default
+        if isinstance(default, fastapi.params.Form):
+            out[name] = default.default
+    return out
 
 
 @app.get("/api/drama/{project_id}/assemble")
@@ -3607,37 +3742,19 @@ async def assemble_episode(project_id: str, payload: dict = Body(default={})) ->
     return JSONResponse({"job": record.id, **result})
 
 
-@app.post("/api/drama/{project_id}/shot/{shot_id}/upload")
-async def drama_upload(project_id: str, shot_id: str,
-                       image: UploadFile,
-                       stage: str = Form("keyframe")) -> JSONResponse:
-    """Use a picture the user already has as this shot's keyframe.
+def _open_still(data: bytes, what: str = "圖片") -> tuple[Image.Image, bool, str]:
+    """An uploaded picture, checked and made plain RGB: (image, had_alpha, mode).
 
-    The gap this closes: the drama tab could only ever *generate* a keyframe,
-    so "I already have the shot I want" had nowhere to go - which is image-to-
-    video's most natural use.
-
-    The upload becomes a real library record rather than a path stored on the
-    shot. That keeps one source of truth: `shot_state` computes progress by
-    joining attempts against the library, and a second kind of attempt that
-    lived somewhere else would need every one of those paths to learn about it.
+    Shared by every path that turns a user's file into a still this app keeps -
+    a shot's keyframe, a comic page - so they refuse the same things with the
+    same words.
     """
-    project = _drama_or_404(project_id)
-    shot = _shot_or_404(project, shot_id)
-    if stage not in ("keyframe", "endframe"):
-        # Not "video": an uploaded clip has no frames this app produced and
-        # nothing downstream can re-derive, and letting one in would make
-        # "已採用影片" mean two different things. Audio has its own endpoint,
-        # because it is not an image and must not be run through PIL.
-        raise HTTPException(400, f"只能匯入關鍵幀或結束幀，不能匯入 {stage}")
-
-    data = await image.read()
     if not data:
         raise HTTPException(400, "圖片是空的")
     if len(data) > MAX_IMPORT_BYTES:
         raise HTTPException(
             400, f"檔案太大（{len(data)/1e6:.0f}MB）。上限是 "
-                 f"{MAX_IMPORT_BYTES//1_000_000}MB —— 關鍵幀不需要這麼大。")
+                 f"{MAX_IMPORT_BYTES//1_000_000}MB —— {what}不需要這麼大。")
     try:
         probe = Image.open(io.BytesIO(data))
         probe.verify()
@@ -3664,28 +3781,37 @@ async def drama_upload(project_id: str, shot_id: str,
         else:
             # Covers CMYK JPEGs and greyscale, both of which reach here.
             opened = opened.convert("RGB")
-        width, height = opened.size
     except HTTPException:
         raise
     except Exception:
         raise HTTPException(400, "無法辨識這個圖片格式。JPG / PNG / WebP 都可以。")
+    return opened, had_alpha, mode_was
 
+
+def _library_still(opened: Image.Image, filename: str, settings: dict,
+                   label: str = "（匯入的圖片）") -> library.Record:
+    """File a still the user brought as a finished library record.
+
+    A real record rather than a path stored somewhere: `shot_state` computes a
+    shot's progress by joining its attempts against the library, and a second
+    kind of attempt living elsewhere would need every one of those paths to
+    learn about it.
+    """
+    width, height = opened.size
     record = library.Record(
         id=uuid.uuid4().hex[:12],
         model_id=UPLOAD_MODEL_ID,
-        prompt=f"（匯入的圖片）{image.filename or ''}".strip(),
+        prompt=f"{label}{filename}".strip(),
         kind="image",
         status="done",
-        source_name=image.filename or "upload",
+        source_name=filename or "upload",
         width=width, height=height,
         created=time.time(),
         finished=time.time(),
         # `kind` means media type, not how it was obtained - the gallery and the
         # job filters both branch on it - so the origin lives in settings.
-        settings={"origin": "upload",
-                  "original_filename": image.filename or "",
-                  "original_mode": mode_was,
-                  "import_stage": stage},
+        settings={"origin": "upload", "original_filename": filename,
+                  "original_mode": opened.mode, **settings},
     )
     name = f"{record.id}.png"
     config.OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -3695,15 +3821,46 @@ async def drama_upload(project_id: str, shot_id: str,
     clean = Image.new("RGB", opened.size)
     clean.putdata(list(opened.getdata()))
     clean.save(config.OUTPUT_DIR / name, "PNG")
-    opened = clean
     record.outputs = [name]
     record.output = name
-    thumb = opened.copy()
+    thumb = clean.copy()
     thumb.thumbnail((480, 480))
     record.thumb = f"{record.id}.jpg"
     lib.thumbs.mkdir(parents=True, exist_ok=True)
     thumb.convert("RGB").save(lib.thumbs / record.thumb, "JPEG", quality=84)
     lib.add(record)
+    return record
+
+
+@app.post("/api/drama/{project_id}/shot/{shot_id}/upload")
+async def drama_upload(project_id: str, shot_id: str,
+                       image: UploadFile,
+                       stage: str = Form("keyframe")) -> JSONResponse:
+    """Use a picture the user already has as this shot's keyframe.
+
+    The gap this closes: the drama tab could only ever *generate* a keyframe,
+    so "I already have the shot I want" had nowhere to go - which is image-to-
+    video's most natural use.
+
+    The upload becomes a real library record rather than a path stored on the
+    shot. That keeps one source of truth: `shot_state` computes progress by
+    joining attempts against the library, and a second kind of attempt that
+    lived somewhere else would need every one of those paths to learn about it.
+    """
+    project = _drama_or_404(project_id)
+    shot = _shot_or_404(project, shot_id)
+    if stage not in ("keyframe", "endframe"):
+        # Not "video": an uploaded clip has no frames this app produced and
+        # nothing downstream can re-derive, and letting one in would make
+        # "已採用影片" mean two different things. Audio has its own endpoint,
+        # because it is not an image and must not be run through PIL.
+        raise HTTPException(400, f"只能匯入關鍵幀或結束幀，不能匯入 {stage}")
+
+    data = await image.read()
+    opened, had_alpha, mode_was = _open_still(data, "關鍵幀")
+    width, height = opened.size
+    record = _library_still(opened, image.filename or "",
+                            {"import_stage": stage, "original_mode": mode_was})
 
     attempts = shot.jobs_for(stage)
     if record.id not in attempts:
@@ -3863,6 +4020,268 @@ async def drama_accept(project_id: str, shot_id: str,
 
 
 # -- experiments: fixed-seed sweeps ------------------------------------------
+
+# -- 漫畫轉分鏡 -------------------------------------------------------------------
+# Pages in, a 短劇 project out: one shot per panel, the panel as its keyframe,
+# the rest read off the page by a local vision-language model. See mangaread.py.
+#
+# A read is held in memory only. It is minutes of work that produces a project,
+# and the project is what persists; a restart mid-read loses the read, says so
+# the next time the page asks, and leaves nothing half-made behind, because
+# nothing is saved until every page has been read and checked.
+
+MANGA_READS: dict[str, dict] = {}
+_MANGA_KEEP = 8
+
+
+def _manga_public(state: dict) -> dict:
+    return {k: v for k, v in state.items() if not k.startswith("_")}
+
+
+def _natural(name: str) -> list:
+    """`page2` before `page10`: the order files are picked in is not reliable."""
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", name)]
+
+
+@app.get("/api/manga")
+async def manga_status() -> JSONResponse:
+    here = set(mangaread.installed(config.MODELS_DIR))
+    reads = sorted(MANGA_READS.values(), key=lambda r: r["started"], reverse=True)
+    return JSONResponse({
+        "readers": [r.public(r.id in here) for r in mangaread.READERS],
+        "default": mangaread.DEFAULT_READER,
+        "tagger": bool(tags.installed(config.MODELS_DIR)),
+        "onnx": _has_onnx(),
+        "max_pages": mangaread.MAX_PAGES,
+        "reads": [_manga_public(r) for r in reads[:_MANGA_KEEP]],
+    })
+
+
+@app.post("/api/manga/reader/{reader_id}/download")
+async def download_reader(reader_id: str) -> JSONResponse:
+    reader = mangaread.get(reader_id)
+    if reader is None:
+        raise HTTPException(404, f"不認識的模型：{reader_id}")
+    return JSONResponse(_queue_single(f"reader:{reader.id}", f"讀漫畫 · {reader.label}",
+                                      reader.file))
+
+
+@app.get("/api/manga/read/{read_id}")
+async def manga_read_status(read_id: str) -> JSONResponse:
+    state = MANGA_READS.get(read_id)
+    if state is None:
+        raise HTTPException(404, "找不到這次讀取 —— app 重開過的話，讀到一半的會不見，要重新開始。")
+    return JSONResponse(_manga_public(state))
+
+
+@app.post("/api/manga/read/{read_id}/stop")
+async def manga_read_stop(read_id: str) -> JSONResponse:
+    state = MANGA_READS.get(read_id)
+    if state is None:
+        raise HTTPException(404, "找不到這次讀取")
+    if state["status"] == "running":
+        state["_stop"] = True
+        state["message"] = "讀完這一頁就停…"
+    return JSONResponse(_manga_public(state))
+
+
+@app.post("/api/manga/read")
+async def manga_read(pages: list[UploadFile] = File(...), reading: str = Form("rtl"),
+                     title: str = Form(""), reader: str = Form("")) -> JSONResponse:
+    """Start reading comic pages into a new 短劇 project."""
+    if reading not in ("rtl", "ltr"):
+        raise HTTPException(400, "閱讀方向只能是 rtl（日漫，右到左）或 ltr（左到右）")
+    chosen = mangaread.get(reader or mangaread.DEFAULT_READER)
+    if chosen is None:
+        raise HTTPException(400, f"不認識的模型：{reader}")
+    if chosen.id not in mangaread.installed(config.MODELS_DIR):
+        raise HTTPException(
+            400, f"還沒下載讀漫畫用的模型「{chosen.label}」"
+                 f"（{chosen.file.size / 1e9:.1f}GB）。按這張卡片上的下載鈕。")
+    # The age check is not optional, so neither is the model that does it.
+    if not tags.installed(config.MODELS_DIR):
+        raise HTTPException(
+            400, "讀漫畫之前要先用「看圖分析模型」檢查每一格有沒有未成年角色 —— "
+                 "到「模型」分頁下載它（約 380MB），再回來按一次。")
+    if not _has_onnx():
+        raise HTTPException(400, "缺少 onnxruntime 套件。關掉 app，跑一次 update.bat 就會裝好。")
+    if any(r["status"] == "running" for r in MANGA_READS.values()):
+        raise HTTPException(409, "已經有一份漫畫在讀了。等它讀完，或先按「停止」。")
+    if not pages:
+        raise HTTPException(400, "沒有收到任何圖片")
+    if len(pages) > mangaread.MAX_PAGES:
+        raise HTTPException(400, f"一次最多 {mangaread.MAX_PAGES} 頁，你選了 {len(pages)} 頁。"
+                                 "分幾次讀，每次會各建一個專案。")
+
+    opened: list[tuple[str, Image.Image]] = []
+    for upload in sorted(pages, key=lambda u: _natural(u.filename or "")):
+        picture, _alpha, _mode = _open_still(await upload.read(), "漫畫頁")
+        opened.append((upload.filename or f"page{len(opened) + 1}", picture))
+
+    read_id = uuid.uuid4().hex[:10]
+    state = {
+        "id": read_id, "status": "running", "page": 0, "pages": len(opened),
+        "panels": 0, "message": "準備中…", "problems": [], "blocked": [],
+        "project_id": "", "reading": reading, "reader": chosen.id,
+        "title": title.strip() or Path(opened[0][0]).stem,
+        "started": time.time(), "finished": 0.0,
+    }
+    MANGA_READS[read_id] = state
+    for old in sorted(MANGA_READS.values(), key=lambda r: r["started"])[:-_MANGA_KEEP]:
+        if old["status"] != "running":
+            MANGA_READS.pop(old["id"], None)
+    task = asyncio.create_task(_manga_run(state, opened, chosen))
+    _background.add(task)
+    task.add_done_callback(_background.discard)
+    return JSONResponse(_manga_public(state))
+
+
+async def _manga_ask(local: ComfyClient, reader, page_png: bytes, name: str,
+                     text: str, panels: int) -> mangaread.PageRead:
+    """One page through the model, with one retry if the answer is not JSON."""
+    uploaded = await local.upload_image(page_png, name)
+    last: Exception | None = None
+    for seed in (7, 8):
+        graph = mangaread.graph(reader.file.name, uploaded, text, seed=seed)
+        problems = await local.validate(graph)
+        if problems:
+            raise ComfyError("ComfyUI 不接受讀漫畫的工作流：" + "；".join(problems[:3]))
+        queued: list[str] = []
+        await local.run(graph, on_queued=queued.append)
+        answers = await local.texts(queued[0]) if queued else []
+        try:
+            return mangaread.parse(answers[-1] if answers else "", panels)
+        except mangaread.Unreadable as exc:
+            last = exc
+    raise ComfyError(f"模型的回答讀不懂（試了兩次）：{last}")
+
+
+async def _manga_run(state: dict, pages: list[tuple[str, Image.Image]], reader) -> None:
+    loop = asyncio.get_running_loop()
+    local = client       # always this computer's ComfyUI: adult pages stay local
+    tagger = tags.installed(config.MODELS_DIR)[0]
+    panels: list[mangaread.Panel] = []
+    crops: list[Image.Image] = []
+    reads: list[mangaread.PageRead] = []
+    layouts: list[list[pagelayout.Box]] = []
+    # The final status is applied only after the model has been unloaded, so
+    # "done" never shows while the card is still full.
+    outcome: dict = {}
+    asked = False
+
+    def stop(reasons: list[str]) -> None:
+        outcome.update(status="blocked", blocked=reasons,
+                       message="這份漫畫看起來有未成年人物，整份停止，什麼都沒有存。"
+                               "這個 app 不做這類內容。")
+
+    def stopped() -> None:
+        outcome.update(status="stopped", message="已停止，什麼都沒有存。")
+
+    try:
+        # 1. Panels, and the age check on every one of them - all pages first,
+        #    so a stop costs seconds, not the model's minutes.
+        for number, (name, page) in enumerate(pages, 1):
+            state.update(page=number, message=f"第 {number}/{len(pages)} 頁：找格子、檢查角色年齡…")
+            found = await loop.run_in_executor(None, pagelayout.detect, page, 900,
+                                               state["reading"])
+            boxes = found.boxes or [pagelayout.Box(0.0, 0.0, 1.0, 1.0)]
+            if not found.boxes:
+                state["problems"].append(f"第 {number} 頁看不出格子，整頁當成一格。")
+            layouts.append(boxes)
+            for box in boxes:
+                crop = mangaread.crop(page, box)
+                guess = await loop.run_in_executor(
+                    None, tags.describe, crop, tags.folder(config.MODELS_DIR, tagger),
+                    tags.DEFAULT_GENERAL)
+                if hit := reverse.blocked(guess):
+                    stop([f"第 {number} 頁：看圖分析模型認出 {'、'.join(hit)}"])
+                    return
+                crops.append(crop)
+            if state.get("_stop"):
+                stopped()
+                return
+
+        # 2. The model reads each page.
+        state["message"] = "等 ComfyUI…"
+        try:
+            await local.wait_until_ready(timeout=60)
+        except ComfyError:
+            raise ComfyError("讀漫畫要用這台電腦的 ComfyUI，但它沒有在跑。"
+                             "用「更新並啟動」或「直接啟動」把它開起來再試一次。")
+        context = mangaread.Context()
+        for number, (name, page) in enumerate(pages, 1):
+            boxes = layouts[number - 1]
+            state.update(page=number,
+                         message=f"第 {number}/{len(pages)} 頁：模型讀圖中"
+                                 f"（{len(boxes)} 格）…" + ("第一頁要先載入模型，約一分鐘。"
+                                                            if number == 1 else ""))
+            png = io.BytesIO()
+            mangaread.mark(page, boxes).save(png, "PNG")
+            text = mangaread.prompt(len(boxes), state["reading"], context)
+            asked = True
+            read = await _manga_ask(local, reader, png.getvalue(),
+                                    f"manga-{state['id']}-{number}.png", text, len(boxes))
+            if reasons := mangaread.blocked(read):
+                stop([f"第 {number} 頁：{r}" for r in reasons])
+                return
+            state["problems"] += [f"第 {number} 頁：{p}" for p in read.problems]
+            reads.append(read)
+            if read.page:
+                context.story.append(read.page)
+            for c in read.characters:
+                if all(c["name"] != k["name"] for k in context.characters):
+                    context.characters.append(c)
+            if state.get("_stop"):
+                stopped()
+                return
+
+        # 3. Everything passed: now, and only now, keep anything.
+        state["message"] = "建立短劇專案…"
+        index = 0
+        for number, read in enumerate(reads, 1):
+            for panel in read.panels:
+                crop = crops[index]
+                index += 1
+                record = _library_still(
+                    crop, f"{state['title']} p{number}-{panel.n}",
+                    {"import_stage": "keyframe", "manga_read": state["id"]},
+                    label="（漫畫格）")
+                panels.append(mangaread.Panel(page=number, read=panel, keyframe=record.id,
+                                              aspect=crop.width / max(1, crop.height)))
+        cast, keys = mangaread.build_cast(reads)
+        DRAMAS.load()
+        project = DRAMAS.create(state["title"])
+        project.delivery = mangaread.delivery_for(panels)
+        if project.delivery.width > project.delivery.height:
+            # The keyframes are the panels, but a keyframe regenerated later
+            # should still come out the delivery's shape, not the 9:16 default.
+            project.keyframes = shortdrama.KeyframeProfile(width=1360, height=768)
+        project.cast = cast
+        project.shots = [mangaread.to_shot(p, keys) for p in panels]
+        project.note = (f"由「漫畫轉分鏡」從 {len(pages)} 頁漫畫建立（{reader.label}）。"
+                        "每一格已經當成那顆鏡頭的關鍵幀；動作、台詞是模型讀的，請檢查過再排影片。")
+        shortdrama.normalise(project)
+        DRAMAS.save()
+        lib.save()
+        outcome.update(status="done", project_id=project.id, panels=len(panels),
+                       message=f"讀完了：{len(pages)} 頁、{len(panels)} 顆鏡頭。")
+    except ComfyError as exc:
+        outcome.update(status="error", message=str(exc))
+    except Exception as exc:  # noqa: BLE001 - a failed read must not take the app down
+        traceback.print_exc()
+        outcome.update(status="error", message=comfy_client.explain(exc, config.COMFY_URL))
+    finally:
+        # Hand the card back: the next thing is almost always a video model,
+        # and a 7GB language model still sitting in memory is in its way.
+        if asked:
+            state["message"] = "把讀圖模型從顯卡卸下來…"
+            try:
+                await local.free()
+            except Exception:  # noqa: BLE001
+                pass
+        state.update(outcome or {"status": "error", "message": "讀取中斷了。"},
+                     finished=time.time())
+
 
 EXPERIMENTS = exp_mod.ExperimentStore(config.OUTPUT_DIR / ".experiments.jsonl")
 EXPERIMENTS.load()
@@ -6492,4 +6911,7 @@ app.mount("/refs", StaticFiles(directory=config.REFS_DIR), name="refs")
 
 @app.get("/")
 async def index() -> HTMLResponse:
-    return HTMLResponse((STATIC / "index.html").read_text(encoding="utf-8"))
+    # no-cache: update.bat replaces this file, and the page must not come back
+    # from the browser's cache as the version from before the update.
+    return HTMLResponse((STATIC / "index.html").read_text(encoding="utf-8"),
+                        headers={"Cache-Control": "no-cache"})

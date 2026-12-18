@@ -333,8 +333,8 @@ class ComfyClient:
 
     # -- execution ----------------------------------------------------------
 
-    async def queue(self, graph: dict) -> str:
-        payload = {"prompt": graph, "client_id": self.client_id}
+    async def queue(self, graph: dict, client_id: str = "") -> str:
+        payload = {"prompt": graph, "client_id": client_id or self.client_id}
         async with self._session() as s:
             async with s.post(f"{self.base}/prompt", json=payload, timeout=120) as r:
                 text = await r.text()
@@ -359,12 +359,20 @@ class ComfyClient:
         keep listening.
         """
         ws_url = self.base.replace("https://", "wss://").replace("http://", "ws://")
-        address = f"{ws_url}/ws?clientId={self.client_id}"
+        # A client id of its own for every run. ComfyUI keeps one socket per
+        # id: a second connection under the same id silently takes the first
+        # one's place, and whichever closes first deletes the other's entry.
+        # The socket left behind still answers pings but never hears another
+        # event, so its job waited forever - which is what reading a manga page
+        # while a video rendered would have done (found by reading ComfyUI's
+        # server.py, 2026-12-18; not seen happen).
+        client_id = str(uuid.uuid4())
+        address = f"{ws_url}/ws?clientId={client_id}"
         async with self._session() as session:
             # Connected before queueing, so the first events are not missed.
             ws = await session.ws_connect(address, heartbeat=WS_HEARTBEAT)
             try:
-                prompt_id = await self.queue(graph)
+                prompt_id = await self.queue(graph, client_id)
                 if on_queued:
                     on_queued(prompt_id)
                 gone_since = 0.0
@@ -510,6 +518,27 @@ class ComfyClient:
         # Drop the preview frames some nodes emit alongside the video.
         videos = [f for f in files if f.filename.lower().endswith((".mp4", ".webm", ".webp", ".gif"))]
         return videos or files
+
+    async def texts(self, prompt_id: str) -> list[str]:
+        """The text a finished job produced - what PreviewAny shows.
+
+        `outputs` only collects files, which is right for every picture and
+        video job and leaves a text-generation job with nothing: its answer is
+        a `text` list in the history, under the node that displayed it.
+        """
+        async with self._session() as s:
+            async with s.get(f"{self.base}/history/{prompt_id}", timeout=60) as r:
+                r.raise_for_status()
+                history = await r.json()
+        entry = history.get(prompt_id) or {}
+        if (entry.get("status") or {}).get("status_str") == "error":
+            raise ComfyError(f"execution failed: {json.dumps(entry['status'])[:500]}")
+        out: list[str] = []
+        for node_output in (entry.get("outputs") or {}).values():
+            for item in node_output.get("text") or []:
+                if isinstance(item, str):
+                    out.append(item)
+        return out
 
     async def download(self, out: OutputFile) -> bytes:
         params = {"filename": out.filename, "subfolder": out.subfolder, "type": out.type}

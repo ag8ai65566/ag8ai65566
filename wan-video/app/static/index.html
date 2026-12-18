@@ -29,11 +29,14 @@
   .tabs .badge { font-size:11px; background:var(--panel2); border-radius:10px; padding:0 6px; margin-left:5px; }
   .card { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:16px; }
   .card + .card { margin-top:12px; }
-  #drop, #qkdrop { border:1.5px dashed var(--line); border-radius:12px; padding:26px 16px;
+  #drop, #qkdrop, #mgdrop { border:1.5px dashed var(--line); border-radius:12px; padding:26px 16px;
     text-align:center; cursor:pointer; transition:.15s; background:var(--panel2); }
-  #drop.hot, #qkdrop.over, #qkdrop.has { border-color:var(--accent); background:#202540; }
-  #drop p, #qkdrop p { margin:6px 0; color:var(--muted); font-size:13px; }
-  #drop strong, #qkdrop strong { font-size:15px; word-break:break-all; }
+  #drop.hot, #qkdrop.over, #qkdrop.has, #mgdrop.over, #mgdrop.has { border-color:var(--accent); background:#202540; }
+  #drop p, #qkdrop p, #mgdrop p { margin:6px 0; color:var(--muted); font-size:13px; }
+  #drop strong, #qkdrop strong, #mgdrop strong { font-size:15px; word-break:break-all; }
+  #mgthumbs { display:flex; gap:6px; flex-wrap:wrap; justify-content:center; margin-top:10px; }
+  #mgthumbs img { height:96px; border-radius:6px; border:1px solid var(--line); }
+  #mgthumbs span { font-size:11px; color:var(--muted); display:block; }
   #preview, #qkpreview { max-height:180px; border-radius:8px; margin-top:12px; display:none; }
   textarea, input[type=text] { width:100%; background:var(--panel2); color:var(--text);
     border:1px solid var(--line); border-radius:10px; padding:11px; font:inherit; resize:vertical; }
@@ -255,41 +258,258 @@
   .m.installed { border-color:#245b43; }
   .m .top { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
   .m .name { font-size:14px; font-weight:600; flex:1; min-width:200px; }
+
+  /* ===== 2026-12 redesign: sidebar shell, home page, one set of component styles =====
+     Later rules on purpose: they refine the tokens and components above instead
+     of rewriting 250 lines that each carry a reason in their comments. */
+  :root {
+    --bg:#0b0c11; --panel:#14161e; --panel2:#1b1e29; --panel3:#232736; --line:#272b39;
+    --text:#eceef4; --muted:#a6acbf; --accent:#7b96ff; --accent2:#b08cff;
+    --ok:#3ecf8e; --warn:#e8ad62; --err:#ff7676;
+    --r-sm:8px; --r-md:12px; --r-lg:16px;
+    --shadow:0 1px 0 rgba(255,255,255,.035) inset, 0 12px 32px -16px rgba(0,0,0,.6);
+    --ease:cubic-bezier(.2,.7,.2,1);
+    --side:236px;
+  }
+  body { font-family:"Segoe UI","Microsoft JhengHei UI","Microsoft JhengHei","Noto Sans TC","PingFang TC",
+      -apple-system,sans-serif; font-size:15px; line-height:1.65; -webkit-font-smoothing:antialiased; }
+  /* `font:600 15px inherit` is not valid CSS (inherit cannot sit inside the
+     shorthand), so every one of those declarations was dropped and buttons fell
+     back to the browser's 13.3px Arial. Measured in Chromium. */
+  button, input, select, textarea { font-family:inherit; }
+  button.go { font-size:15px; font-weight:600; }
+  button.ghost { font-size:13px; font-weight:500; }
+  button.tiny { font-size:12px; }
+  button.up { font-size:12px; font-weight:600; }
+  .modes button { font-size:13px; font-weight:500; white-space:nowrap; }
+  #sdshots textarea.grow { font-size:13px; }
+  ::selection { background:color-mix(in srgb, var(--accent) 38%, transparent); }
+  * { scrollbar-width:thin; scrollbar-color:#3a3f52 transparent; }
+  ::-webkit-scrollbar { width:10px; height:10px; }
+  ::-webkit-scrollbar-thumb { background:#343949; border-radius:10px; border:2px solid var(--bg); }
+  ::-webkit-scrollbar-thumb:hover { background:#4a5066; }
+
+  .skip { position:absolute; left:-999px; top:8px; z-index:100; background:var(--accent); color:#0b0d16;
+    padding:8px 14px; border-radius:8px; font-weight:600; }
+  .skip:focus { left:8px; }
+
+  .shell { display:grid; grid-template-columns:var(--side) minmax(0,1fr); min-height:100vh; }
+  .side { position:sticky; top:0; height:100vh; overflow-y:auto; display:flex; flex-direction:column; gap:6px;
+    padding:16px 12px 14px; background:linear-gradient(180deg,#12141c 0%,#0e1016 100%);
+    border-right:1px solid var(--line); z-index:20; }
+  .brand { display:flex; gap:11px; align-items:center; padding:2px 6px 8px; }
+  .brand .logo { width:36px; height:36px; border-radius:11px; flex:none; display:grid; place-items:center;
+    background:linear-gradient(135deg,var(--accent),var(--accent2)); color:#0b0d16;
+    box-shadow:0 8px 20px -8px var(--accent); }
+  .brand .logo .ic { width:18px; height:18px; fill:currentColor; stroke:none; }
+  .brand h1 { font-size:16px; margin:0; line-height:1.3; letter-spacing:.01em; }
+  .brand .sub { margin:2px 0 0; font-size:11.5px; line-height:1.45; }
+  .ic { width:18px; height:18px; flex:none; vertical-align:middle; }
+
+  .side .tabs { flex-direction:column; flex-wrap:nowrap; gap:2px; border-bottom:0; margin:0; }
+  .side .tabs button { display:flex; align-items:center; gap:11px; width:100%; text-align:left;
+    padding:7px 12px; border:0; border-radius:10px; font-size:14px; font-weight:500; color:var(--muted);
+    min-height:36px; line-height:1.35; transition:background .15s var(--ease), color .15s var(--ease); }
+  .side .tabs button:hover { background:var(--panel2); color:var(--text); }
+  .side .tabs button.on { background:color-mix(in srgb, var(--accent) 15%, transparent); color:var(--text);
+    box-shadow:inset 3px 0 0 var(--accent); }
+  .side .tabs button .ic { opacity:.8; }
+  .side .tabs button.on .ic { color:var(--accent); opacity:1; }
+  .side .tabs .badge { margin-left:auto; font-size:11px; min-width:24px; text-align:center; }
+  .navgrp { font-size:11px; font-weight:600; letter-spacing:.14em; color:#81879c; padding:10px 12px 3px; }
+
+  .sidefoot { margin-top:auto; display:flex; flex-direction:column; gap:7px; padding:12px 6px 0;
+    border-top:1px solid var(--line); }
+  .sidefoot .modes { display:flex; margin:0; width:100%; }
+  .sidefoot .modes button { flex:1; padding:6px 8px; }
+  .sidefoot #wherenote:empty { display:none; }
+  .stats { display:flex; flex-direction:column; gap:6px; margin-top:4px; }
+  .stat { display:flex; align-items:center; gap:8px; font-size:12.5px; color:var(--muted); line-height:1.4; }
+  .stat .ic { width:15px; height:15px; opacity:.75; }
+  .dot { width:9px; height:9px; margin:0 3px; border-radius:50%; background:#5b6174; flex:none; }
+  .dot.ok { background:var(--ok); box-shadow:0 0 0 3px color-mix(in srgb, var(--ok) 22%, transparent); }
+  .dot.bad { background:var(--err); box-shadow:0 0 0 3px color-mix(in srgb, var(--err) 22%, transparent); }
+
+  #main { max-width:1260px; margin:0 auto; padding:22px 30px 90px; width:100%; }
+  .topbar { display:flex; align-items:flex-end; gap:16px; margin:0 0 18px; padding-bottom:14px;
+    border-bottom:1px solid var(--line); }
+  .topbar .pt { font-size:23px; font-weight:700; line-height:1.3; letter-spacing:.01em; }
+  .topbar .pd { color:var(--muted); font-size:13.5px; margin-top:2px; }
+
+  .card { border-radius:var(--r-lg); box-shadow:var(--shadow); padding:18px; }
+  .card + .card { margin-top:14px; }
+  .cardhd { display:flex; align-items:center; gap:8px; margin-bottom:10px; font-size:15px; }
+  button.go { border-radius:11px; box-shadow:0 8px 20px -12px var(--accent);
+    transition:filter .15s var(--ease), transform .1s var(--ease), box-shadow .15s; }
+  button.go:hover:not(:disabled) { filter:brightness(1.08); box-shadow:0 10px 24px -10px var(--accent); }
+  button.go:active:not(:disabled) { transform:translateY(1px); }
+  button.ghost { transition:background .15s var(--ease), color .15s, border-color .15s; }
+  button.ghost:hover:not(:disabled) { background:var(--panel2); color:var(--text); border-color:var(--line-strong); }
+  .modes button { transition:background .15s var(--ease), color .15s; }
+  .modes button:hover:not(.on) { color:var(--text); }
+  input, select, textarea { transition:border-color .15s var(--ease), background .15s; }
+  input:hover, select:hover, textarea:hover { border-color:#868a96; }
+  details > summary { cursor:pointer; }
+  .banner { border-radius:var(--r-md); }
+
+  /* home */
+  .hero { padding:28px 28px 24px;
+    background:radial-gradient(900px 260px at 0% 0%, color-mix(in srgb, var(--accent) 16%, transparent), transparent 65%),
+               radial-gradient(700px 240px at 100% 0%, color-mix(in srgb, var(--accent2) 13%, transparent), transparent 65%),
+               var(--panel); }
+  .hero .ht { font-size:27px; font-weight:700; line-height:1.3; margin:0 0 6px; }
+  .hero p { color:var(--muted); margin:0; max-width:62ch; }
+  /* Eight tasks: rows of four or two, never three with a ragged last row. */
+  .tasks { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:12px; margin-top:14px; }
+  @media (min-width: 1380px) { .tasks { grid-template-columns:repeat(4, minmax(0, 1fr)); } }
+  @media (max-width: 560px) { .tasks { grid-template-columns:1fr; } }
+  .task { display:flex; flex-direction:column; align-items:flex-start; gap:7px; text-align:left; cursor:pointer;
+    padding:16px 16px 15px; min-height:128px; border-radius:var(--r-lg); background:var(--panel);
+    border:1px solid var(--line); color:var(--text); box-shadow:var(--shadow);
+    transition:border-color .18s var(--ease), background .18s var(--ease), transform .18s var(--ease); }
+  .task:hover { border-color:color-mix(in srgb, var(--accent) 55%, var(--line)); background:var(--panel2);
+    transform:translateY(-2px); }
+  .task .ti { width:38px; height:38px; border-radius:11px; display:grid; place-items:center;
+    background:color-mix(in srgb, var(--accent) 15%, transparent); color:var(--accent); }
+  .task .ti .ic { width:20px; height:20px; }
+  .task b { font-size:15px; font-weight:600; }
+  .task .d { color:var(--muted); font-size:13px; line-height:1.55; }
+  .homecols { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1.3fr); gap:14px; margin-top:14px; }
+  .homecols .card + .card { margin-top:0; }
+  .ready { list-style:none; margin:0; padding:0; display:flex; flex-direction:column; gap:8px; }
+  .ready li { display:flex; gap:10px; align-items:flex-start; font-size:13.5px; line-height:1.5;
+    padding:9px 11px; border-radius:10px; background:var(--panel2); }
+  .ready .mk { width:22px; height:22px; flex:none; border-radius:50%; display:grid; place-items:center;
+    font-size:12px; font-weight:700; margin-top:1px; }
+  .ready .mk.ok { background:color-mix(in srgb, var(--ok) 20%, transparent); color:var(--ok); }
+  .ready .mk.no { background:color-mix(in srgb, var(--warn) 20%, transparent); color:var(--warn); }
+  .ready li .s { display:block; }
+  .ready li button { margin-left:auto; flex:none; }
+  .hrecent { display:grid; grid-template-columns:repeat(auto-fill, minmax(104px, 1fr)); gap:8px; }
+  .hrecent button { position:relative; padding:0; border:1px solid var(--line); border-radius:10px; overflow:hidden;
+    background:#000; aspect-ratio:1/1; cursor:pointer; transition:border-color .15s; }
+  .hrecent button:hover { border-color:var(--accent); }
+  .hrecent img { width:100%; height:100%; object-fit:cover; display:block; }
+  .hrecent .k { position:absolute; left:5px; bottom:5px; font-size:10.5px; padding:1px 6px; border-radius:6px;
+    background:#000b; color:#fff; }
+
+  @media (max-width: 1020px) {
+    .shell { display:block; }
+    .side { position:sticky; top:0; height:auto; flex-direction:row; flex-wrap:wrap; align-items:center;
+      gap:6px 10px; padding:8px 12px; border-right:0; border-bottom:1px solid var(--line); }
+    .brand { padding:0; }
+    .brand .sub, .navgrp, .stats, .sidefoot > .s { display:none; }
+    .side .tabs { order:3; flex-direction:row; width:100%; overflow-x:auto; }
+    .side .tabs button { width:auto; white-space:nowrap; padding:7px 11px; min-height:36px; }
+    .side .tabs button.on { box-shadow:inset 0 -2px 0 var(--accent); }
+    .sidefoot { margin:0 0 0 auto; padding:0; border:0; flex-direction:row; align-items:center; }
+    .sidefoot .modes { width:auto; }
+    #main { padding:16px 14px 80px; }
+    .homecols { grid-template-columns:1fr; }
+    .homecols .card + .card { margin-top:0; }
+  }
 </style>
 </head>
 <body>
-<div class="wrap">
-  <h1>圖片 → 動畫</h1>
-  <div class="sub" id="sub">本機執行 · 無內容過濾</div>
-  <!-- Where new jobs run. A job keeps the target it was submitted with. -->
-  <div class="row" style="margin:6px 0;gap:8px;align-items:center">
-    <span class="s">在哪裡跑：</span>
-    <div class="modes" id="where" role="group" aria-label="在哪裡跑" style="margin:0">
+<a class="skip" href="#main">跳到主要內容</a>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false"><defs>
+  <symbol id="i-home" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8"/><path d="M3 10a2 2 0 0 1 .709-1.528l7-5.999a2 2 0 0 1 2.582 0l7 5.999A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
+  <symbol id="i-film" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M7 3v18"/><path d="M3 7.5h4"/><path d="M3 12h18"/><path d="M3 16.5h4"/><path d="M17 3v18"/><path d="M17 7.5h4"/><path d="M17 16.5h4"/></symbol>
+  <symbol id="i-image" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></symbol>
+  <symbol id="i-clapper" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20.2 6 3 11l-.9-2.4c-.3-1.1.3-2.2 1.3-2.5l13.5-4c1.1-.3 2.2.3 2.5 1.3Z"/><path d="m6.2 5.3 3.1 3.9"/><path d="m12.4 3.4 3.1 4"/><path d="M3 11h18v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></symbol>
+  <symbol id="i-grid" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/></symbol>
+  <symbol id="i-book" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 7v14"/><path d="M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z"/></symbol>
+  <symbol id="i-layers" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/></symbol>
+  <symbol id="i-user" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="5"/><path d="M20 21a8 8 0 0 0-16 0"/></symbol>
+  <symbol id="i-drive" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v8"/><path d="m16 6-4 4-4-4"/><rect width="20" height="8" x="2" y="14" rx="2"/><path d="M6 18h.01"/><path d="M10 18h.01"/></symbol>
+  <symbol id="i-sliders" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 4h-7"/><path d="M10 4H3"/><path d="M21 12h-9"/><path d="M8 12H3"/><path d="M21 20h-5"/><path d="M12 20H3"/><path d="M14 2v4"/><path d="M8 10v4"/><path d="M16 18v4"/></symbol>
+  <symbol id="i-panels" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 9h18"/><path d="M9 21V9"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></symbol>
+  <symbol id="i-palette" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="13.5" cy="6.5" r="1"/><circle cx="17.5" cy="10.5" r="1"/><circle cx="8.5" cy="7.5" r="1"/><circle cx="6.5" cy="12.5" r="1"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/></symbol>
+  <symbol id="i-cpu" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="16" height="16" x="4" y="4" rx="2"/><rect width="6" height="6" x="9" y="9" rx="1"/><path d="M15 2v2"/><path d="M15 20v2"/><path d="M2 15h2"/><path d="M2 9h2"/><path d="M20 15h2"/><path d="M20 9h2"/><path d="M9 2v2"/><path d="M9 20v2"/></symbol>
+  <symbol id="i-queue" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h.01"/><path d="M3 18h.01"/><path d="M3 6h.01"/><path d="M8 12h13"/><path d="M8 18h13"/><path d="M8 6h13"/></symbol>
+  <symbol id="i-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path fill="currentColor" stroke="none" d="M7 5.5v13a1 1 0 0 0 1.52.85l10.4-6.5a1 1 0 0 0 0-1.7L8.52 4.65A1 1 0 0 0 7 5.5z"/></symbol>
+</defs></svg>
+<div class="shell">
+<!-- The left column: where you are, where jobs run, and whether the machine is
+     ready. It used to be a heading, a status sentence and a row of nine tabs
+     stacked above every page, so the first thing on every page was chrome. -->
+<aside class="side" aria-label="導覽與狀態">
+  <div class="brand">
+    <div class="logo" aria-hidden="true"><svg class="ic" focusable="false"><use href="#i-play"/></svg></div>
+    <div class="brandtx"><h1>圖片 → 動畫</h1>
+      <div class="sub" id="sub">本機執行 · 無內容過濾</div></div>
+  </div>
+
+  <nav class="tabs" role="tablist" aria-label="主要分頁" aria-orientation="vertical">
+    <div class="navgrp" aria-hidden="true">開始</div>
+    <button class="on" data-tab="home" role="tab" aria-controls="tab-home" aria-selected="true"><svg class="ic" aria-hidden="true" focusable="false"><use href="#i-home"/></svg>首頁</button>
+    <div class="navgrp" aria-hidden="true">創作</div>
+    <button data-tab="gen" role="tab" aria-controls="tab-gen" aria-selected="false"><svg class="ic" aria-hidden="true" focusable="false"><use href="#i-film"/></svg>影片</button>
+    <button data-tab="img" role="tab" aria-controls="tab-img" aria-selected="false"><svg class="ic" aria-hidden="true" focusable="false"><use href="#i-image"/></svg>圖片</button>
+    <button data-tab="sd" role="tab" aria-controls="tab-sd" aria-selected="false"><svg class="ic" aria-hidden="true" focusable="false"><use href="#i-clapper"/></svg>短劇</button>
+    <div class="navgrp" aria-hidden="true">素材與角色</div>
+    <button data-tab="lib" role="tab" aria-controls="tab-lib" aria-selected="false"><svg class="ic" aria-hidden="true" focusable="false"><use href="#i-grid"/></svg>素材庫<span class="badge" id="libcount">0</span></button>
+    <button data-tab="pb" role="tab" aria-controls="tab-pb" aria-selected="false"><svg class="ic" aria-hidden="true" focusable="false"><use href="#i-book"/></svg>提詞庫<span class="badge" id="pbcount">0</span></button>
+    <button data-tab="lora" role="tab" aria-controls="tab-lora" aria-selected="false"><svg class="ic" aria-hidden="true" focusable="false"><use href="#i-layers"/></svg>LoRA</button>
+    <button data-tab="train" role="tab" aria-controls="tab-train" aria-selected="false"><svg class="ic" aria-hidden="true" focusable="false"><use href="#i-user"/></svg>訓練角色</button>
+    <div class="navgrp" aria-hidden="true">系統</div>
+    <button data-tab="mdl" role="tab" aria-controls="tab-mdl" aria-selected="false"><svg class="ic" aria-hidden="true" focusable="false"><use href="#i-drive"/></svg>模型</button>
+    <button data-tab="set" role="tab" aria-controls="tab-set" aria-selected="false"><svg class="ic" aria-hidden="true" focusable="false"><use href="#i-sliders"/></svg>設定</button>
+  </nav>
+
+  <div class="sidefoot">
+    <!-- Where new jobs run. A job keeps the target it was submitted with. -->
+    <div class="s">在哪裡跑</div>
+    <div class="modes" id="where" role="group" aria-label="在哪裡跑">
       <button data-where="local" class="on">本機</button>
       <button data-where="cloud">雲端 GPU</button>
     </div>
     <span class="s" id="wherenote"></span>
+    <div class="stats" role="status" aria-live="polite">
+      <div class="stat"><i class="dot" id="stcomfydot" aria-hidden="true"></i><span id="stcomfy">ComfyUI：檢查中…</span></div>
+      <div class="stat"><svg class="ic" aria-hidden="true" focusable="false"><use href="#i-cpu"/></svg><span id="stgpu">顯卡：讀取中…</span></div>
+      <div class="stat"><svg class="ic" aria-hidden="true" focusable="false"><use href="#i-queue"/></svg><span id="stqueue">目前沒有工作在跑</span></div>
+      <div class="stat"><svg class="ic" aria-hidden="true" focusable="false"><use href="#i-drive"/></svg><span id="stmodels">模型：讀取中…</span></div>
+    </div>
   </div>
+</aside>
+
+<div class="wrap" id="main">
+  <header class="topbar">
+    <div><div class="pt" id="pagetitle" role="heading" aria-level="2">首頁</div>
+      <div class="pd" id="pagedesc"></div></div>
+  </header>
 
   <!-- The app hands every job to ComfyUI and cannot start it itself, so
        "ComfyUI is not running" is the most common failure there is. It used to
        surface as a raw ClientConnectorError under the generate button. -->
-  <div class="banner warn hidden" id="comfydown" style="margin:10px 0"></div>
+  <div class="banner warn hidden" id="comfydown" style="margin:0 0 14px"></div>
 
-  <nav class="tabs" role="tablist" aria-label="主要分頁">
-    <button class="on" data-tab="gen" role="tab" aria-controls="tab-gen" aria-selected="true">影片</button>
-    <button data-tab="img" role="tab" aria-controls="tab-img" aria-selected="false">圖片</button>
-    <button data-tab="lib" role="tab" aria-controls="tab-lib" aria-selected="false">素材庫<span class="badge" id="libcount">0</span></button>
-    <button data-tab="pb" role="tab" aria-controls="tab-pb" aria-selected="false">提詞庫<span class="badge" id="pbcount">0</span></button>
-    <button data-tab="sd" role="tab" aria-controls="tab-sd" aria-selected="false">短劇</button>
-    <button data-tab="train" role="tab" aria-controls="tab-train" aria-selected="false">訓練角色</button>
-    <button data-tab="lora" role="tab" aria-controls="tab-lora" aria-selected="false">LoRA</button>
-    <button data-tab="mdl" role="tab" aria-controls="tab-mdl" aria-selected="false">模型</button>
-    <button data-tab="set" role="tab" aria-controls="tab-set" aria-selected="false">設定</button>
-  </nav>
+  <!-- ================= 首頁 ================= -->
+  <div id="tab-home" role="tabpanel" tabindex="0">
+    <section class="card hero">
+      <div class="ht">今天想做什麼？</div>
+      <p>點一件事就帶你到對的地方。全部在你自己的電腦上跑：不用帳號、不會上傳、沒有內容過濾。</p>
+    </section>
+    <div class="tasks" id="hometasks"></div>
+    <div class="homecols">
+      <section class="card">
+        <div class="cardhd"><b>電腦準備好了沒</b><span class="spacer"></span>
+          <button class="ghost tiny" id="homerefresh">重新檢查</button></div>
+        <ul class="ready" id="homeready"><li class="s">檢查中…</li></ul>
+      </section>
+      <section class="card">
+        <div class="cardhd"><b>最近做的</b><span class="spacer"></span>
+          <button class="ghost tiny" id="homelib">打開素材庫</button></div>
+        <div class="hrecent" id="homerecent"><div class="s">還沒有作品。</div></div>
+      </section>
+    </div>
+  </div>
 
   <!-- ================= 生成 ================= -->
-  <div id="tab-gen" role="tabpanel" tabindex="0">
+  <div id="tab-gen" role="tabpanel" tabindex="0" class="hidden">
     <div class="card">
       <div id="drop">
         <strong>把圖片拖進來</strong>
@@ -821,7 +1041,7 @@
         </label>
         <div class="spacer"></div>
         <span class="s" id="libstats"></span>
-        <button class="ghost tiny" id="sweep" title="刪掉沒有紀錄的孤兒影片檔">清孤兒檔</button>
+        <button class="ghost tiny" id="sweep" title="刪掉素材庫清單裡已經沒有的檔案：例如超過 2000 筆、被移出清單的舊作品">清孤兒檔</button>
         <button class="ghost tiny danger" id="clearlib">清空（保留星號）</button>
       </div>
       <div class="note">
@@ -933,6 +1153,49 @@
       </div>
       <div class="s" id="qknote" style="margin-top:8px"></div>
       <div id="qkout" style="margin-top:10px"></div>
+    </div>
+
+    <!-- Comic pages in, a shot list out. Above the planner because it ends
+         in one: a project whose shots are the panels. -->
+    <div class="card" id="mgcard" style="margin-top:12px">
+      <h2 style="margin-top:0">漫畫 → 影片<span class="s">　丟幾頁漫畫進來，AI 幫你拆成分鏡</span></h2>
+      <div class="s">選幾頁漫畫 → 這台電腦上的看圖模型找出每一格、讀對白、想好每一格要怎麼動 →
+        自動開一個短劇專案，<b>每一格就是一顆鏡頭的第一幀</b>。之後在下面「排一整集」檢查分鏡、
+        一次生完、接成一支影片。<b>全程在你自己的電腦跑，圖不會送到任何雲端服務。</b></div>
+
+      <div id="mgdrop" style="margin-top:10px">
+        <strong>把漫畫頁拖進來（可以一次很多頁）</strong>
+        <p>或點一下選檔案 · 會照檔名排頁序（page2 在 page10 前面）</p>
+        <div id="mgthumbs"></div>
+      </div>
+      <input type="file" id="mgfile" accept="image/*" multiple hidden>
+
+      <div class="row" style="margin-top:8px;gap:8px;flex-wrap:wrap">
+        <label class="f">閱讀方向
+          <select id="mgreading" aria-label="閱讀方向">
+            <option value="rtl">日本漫畫（右 → 左）</option>
+            <option value="ltr">左 → 右（條漫、美漫、多數中文漫畫）</option>
+          </select></label>
+        <label class="f" style="flex:1;min-width:180px">專案名稱
+          <input type="text" id="mgtitle" aria-label="新專案名稱" placeholder="不填就用第一頁的檔名"></label>
+        <div class="spacer"></div>
+        <button class="go" id="mggo">開始讀</button>
+        <button class="ghost tiny hidden" id="mgstop">停止</button>
+      </div>
+      <div class="s" id="mgmodel" style="margin-top:8px"></div>
+      <div id="mgstate" style="margin-top:8px"></div>
+      <details style="margin-top:8px">
+        <summary class="s" style="cursor:pointer">它做得到什麼、做不到什麼</summary>
+        <div class="s" style="margin-top:6px;line-height:1.7">
+          ・<b>格子</b>：整齊的格線抓得準；斜格、破格、滿版跨頁可能抓錯，讀完在分鏡表裡刪改就好。<br>
+          ・<b>對白</b>：會照抄對話框原文，翻譯和狀聲字放在每顆鏡頭的備註。小字、手寫字可能讀錯。<br>
+          ・<b>對話框</b>：目前<b>不會擦掉</b>，影片裡對話框會跟著畫面動。黑白漫畫也不會自動上色。<br>
+          ・<b>速度</b>：在 RTX 3080 上，第一頁約一分鐘（要先載入 7GB 的模型），之後每頁約 10 秒。
+            讀完會把模型從顯卡卸下來，不佔接下來生影片的空間。<br>
+          ・<b>年齡界線</b>：每一格都會先檢查。看起來有未成年角色，整份停止、什麼都不存。<br>
+          ・模型寫的動作只是第一版：生影片前請在分鏡表裡看過一遍。
+        </div>
+      </details>
     </div>
 
     <details id="sdfull" style="margin-top:12px">
@@ -1359,6 +1622,7 @@
     <div class="card" id="setbody"></div>
   </div>
 </div>
+</div>
 
 <script>
 const $ = (s) => document.querySelector(s);
@@ -1387,13 +1651,125 @@ const LAB = { info: {}, target: '', preview: '', matches: [], run: null, timer: 
 const labPct = (x) => x == null ? '' : Math.round(x * 100) + '%';
 let CIV = { items: [], cursor: '', loading: false };
 
+
+/* ---------- home ---------- */
+const HOMETASKS = [
+  { go: 'gen', icon: 'i-film', t: '讓一張圖動起來', d: '丟一張圖、寫一句「怎麼動」，幾分鐘後拿到影片。', focus: '#drop' },
+  { go: 'img', icon: 'i-image', t: '打提詞畫一張圖', d: '動漫、寫實十幾種底模，也能用一句話改圖。' },
+  { go: 'sd', icon: 'i-panels', t: '漫畫變影片', d: '丟幾頁漫畫，AI 自己切格、讀對白、排好分鏡，每一格變一顆鏡頭。', focus: '#mgcard' },
+  { go: 'sd', icon: 'i-clapper', t: '排一整集短劇', d: '角色表、分鏡表、整集一次生完，最後接成一支影片。', open: '#sdfull' },
+  { go: 'img', icon: 'i-search', t: '看圖猜設定', d: '一張圖是用什麼提詞、模型、LoRA 做的，照著做出很像的。', click: '#inspbtn' },
+  { go: 'img', icon: 'i-palette', t: '找畫風、混畫師', d: '繪師實驗室：每位畫師試畫一張、排名，再混出你要的畫風。', click: '#labbtn' },
+  { go: 'train', icon: 'i-user', t: '訓練自己的角色', d: '同一個角色每張都長一樣：一步一步做出角色 LoRA。' },
+  { go: 'lora', icon: 'i-layers', t: '找、裝 LoRA', d: '在 CivitAI 搜尋畫風和角色，一鍵下載到對的資料夾。' },
+];
+function goTask(task) {
+  showTab(document.querySelector(`.tabs button[data-tab="${task.go}"]`));
+  if (task.open && $(task.open)) $(task.open).open = true;
+  if (task.click && $(task.click)) $(task.click).click();
+  const sel = task.focus || task.open || task.click;
+  const el = sel ? $(sel) : null;
+  setTimeout(() => (el || $('#main')).scrollIntoView({ behavior: 'smooth', block: 'start' }), 60);
+}
+function wireHome() {
+  $('#hometasks').innerHTML = HOMETASKS.map((t, i) => `
+    <button class="task" data-i="${i}"><span class="ti"><svg class="ic" aria-hidden="true" focusable="false"><use href="#${t.icon}"/></svg></span>
+      <b>${esc(t.t)}</b><span class="d">${esc(t.d)}</span></button>`).join('');
+  $('#hometasks').querySelectorAll('.task').forEach((b) => b.onclick = () => goTask(HOMETASKS[+b.dataset.i]));
+  $('#homelib').onclick = () => showTab(document.querySelector('.tabs button[data-tab="lib"]'));
+  $('#homerefresh').onclick = async () => { HOME.manga = null; await refreshHealth(); renderHome(true); };
+}
+const HOME = { manga: null, sig: '' };
+const gpuName = (g) => {
+  const d = ((g || {}).devices || [])[0];
+  const m = d && /NVIDIA\s+(?:GeForce\s+)?(.+?)\s*:/.exec(d.name || '');
+  return m ? m[1] : (d ? String(d.name || '').split(':')[0] : '');
+};
+async function renderHome(force) {
+  if ($('#tab-home').classList.contains('hidden')) return;
+  if (force || !HOME.manga) {
+    try { HOME.manga = await (await fetch('/api/manga')).json(); } catch { HOME.manga = HOME.manga || {}; }
+  }
+  const comfy = (HEALTH.comfy || {}), g = HEALTH.gpu || {}, lib = HEALTH.library || {};
+  const vids = (MODELS || []).filter((m) => m.role !== 'tts');
+  const haveVid = vids.filter((m) => m.installed);
+  const mg = HOME.manga || {}, reader = (mg.readers || [])[0];
+  const row = (good, title, detail, btn) => `<li><span class="mk ${good ? 'ok' : 'no'}">${good ? '✓' : '!'}</span>
+      <span><b>${title}</b><span class="s">${detail}</span></span>${btn || ''}</li>`;
+  const go = (tab, label) => `<button class="ghost tiny" data-hgo="${tab}">${label}</button>`;
+  const rows = [
+    row(!!comfy.ok, comfy.ok ? 'ComfyUI 正在跑' : 'ComfyUI 沒有開',
+        comfy.ok ? '生成都交給它，這一項沒問題。' : '現在什麼都生不出來。上面的黃色提示有「幫我啟動 ComfyUI」。'),
+    row(!!g.vram_gb, g.vram_gb ? `顯卡：${esc(gpuName(g) || 'NVIDIA')} · ${g.vram_gb}GB` : '讀不到顯卡',
+        g.vram_gb ? (g.dynamic_vram === 'on' ? '放不下的模型會自動分一部分到系統記憶體，不用調參數。'
+                                             : '「模型」分頁每個模型旁邊會說你的卡跑不跑得動。')
+                  : 'ComfyUI 開起來之後才讀得到。'),
+    row(haveVid.length > 0, `影片模型：已裝 ${haveVid.length} 個`,
+        haveVid.length ? esc([...new Set(haveVid.map((m) => m.label.split('—')[0].trim()))].slice(0, 3).join('、'))
+                         + (new Set(haveVid.map((m) => m.label.split('—')[0].trim())).size > 3 ? ' 等' : '')
+                       : '至少要下載一個才能做影片。', haveVid.length ? '' : go('mdl', '去下載')),
+    row(!!mg.tagger, mg.tagger ? '看圖分析模型：已裝' : '看圖分析模型：還沒裝',
+        '讀漫畫、看圖猜設定、訓練前檢查都會用到它。', mg.tagger ? '' : go('mdl', '去下載')),
+    row(!!(reader && reader.installed), reader && reader.installed ? '讀漫畫模型：已裝' : '讀漫畫模型：還沒裝',
+        '「漫畫變影片」要用的 Qwen3.5 9B（7.3GB）。', reader && reader.installed ? '' : go('sd', '去下載')),
+  ];
+  $('#homeready').innerHTML = rows.join('');
+  $('#homeready').querySelectorAll('[data-hgo]').forEach((b) => b.onclick = () => {
+    showTab(document.querySelector(`.tabs button[data-tab="${b.dataset.hgo}"]`));
+    if (b.dataset.hgo === 'sd') setTimeout(() => $('#mgcard') && $('#mgcard').scrollIntoView({ block: 'start' }), 60);
+  });
+  const recent = (JOBS || []).filter((j) => j.status === 'done' && (j.thumb || (j.kind === 'image' && j.output))).slice(0, 12);
+  const sig = JSON.stringify(recent.map((j) => j.id));
+  if (sig !== HOME.sig) {
+    HOME.sig = sig;
+    $('#homerecent').innerHTML = recent.map((j) => `<button title="${esc((j.prompt || '').slice(0, 80))}" data-hlib="1">
+        <img src="${j.thumb || j.output}" alt="${esc((j.prompt || '作品').slice(0, 40))}" loading="lazy">
+        <span class="k">${j.kind === 'image' ? '圖' : j.kind === 'comic' ? '漫畫' : '影片'}</span></button>`).join('')
+      || '<div class="s">還沒有作品。從上面挑一件事開始吧。</div>';
+    $('#homerecent').querySelectorAll('[data-hlib]').forEach((b) => b.onclick = () =>
+      showTab(document.querySelector('.tabs button[data-tab="lib"]')));
+  }
+}
+function renderSideStatus() {
+  const comfy = HEALTH.comfy || {}, g = HEALTH.gpu || {};
+  const cloud = HEALTH.target === 'cloud';
+  $('#stcomfydot').className = 'dot ' + (cloud ? '' : comfy.ok ? 'ok' : 'bad');
+  $('#stcomfy').textContent = cloud ? '工作送到雲端 GPU' : comfy.ok ? 'ComfyUI 正在跑' : 'ComfyUI 沒有開';
+  $('#stgpu').textContent = g.vram_gb ? `${gpuName(g) || '顯卡'} · ${g.vram_gb}GB` : '顯卡：讀不到';
+}
+function renderQueueStatus(queued) {
+  const running = (JOBS || []).filter((j) => j.status === 'running').length;
+  const waiting = Math.max(queued || 0, (JOBS || []).filter((j) => j.status === 'queued').length);
+  $('#stqueue').textContent = running || waiting
+    ? `正在生成 ${running} 個${waiting ? `，排隊 ${waiting} 個` : ''}` : '目前沒有工作在跑';
+}
+
 /* ---------- tabs ---------- */
 // Derived from the buttons themselves rather than a hand-kept list: a
 // hardcoded list silently loses any tab added later, which is exactly what
 // happened to 提詞庫 - the panel existed and was simply never un-hidden.
 const TABBTNS = [...document.querySelectorAll('.tabs button')];
 const TABS = TABBTNS.map((b) => b.dataset.tab);
+// What each page is for, in one line, shown above it. Nine tabs with one-word
+// names left a first-time user guessing where 讀漫畫 or 看圖猜設定 lived.
+const TABINFO = {
+  home: ['首頁', '從這裡開始：選一件想做的事，或看看電腦準備好了沒。'],
+  gen: ['影片', '丟一張圖、寫一句怎麼動，生成幾秒的影片。'],
+  img: ['圖片', '打提詞畫圖、用一句話改圖、畫漫畫分鏡、看圖猜設定、繪師實驗室。'],
+  sd: ['短劇', '做一段影片、漫畫轉分鏡，或排一整集：分鏡表、一次生完、接成一支。'],
+  lib: ['素材庫', '做過的每一支影片和每一張圖都在這裡。'],
+  pb: ['提詞庫', '動作／姿勢法典，和你自己匯入的提詞範例。'],
+  lora: ['LoRA', '在 CivitAI 搜尋、下載、管理畫風和角色 LoRA。'],
+  train: ['訓練角色', '一步一步做出自己的角色 LoRA，讓同一個角色每張都長一樣。'],
+  mdl: ['模型', '下載和管理影片、圖片和輔助模型。'],
+  set: ['設定', '金鑰、ComfyUI 啟動參數、雲端 GPU、本機自我檢測。'],
+};
 function showTab(b) {
+  const info = TABINFO[b.dataset.tab] || [b.textContent.trim(), ''];
+  $('#pagetitle').textContent = info[0];
+  $('#pagedesc').textContent = info[1];
+  // The tab goes in the address, so a reload (or 更新並啟動) comes back to it.
+  try { history.replaceState(null, '', '#t=' + b.dataset.tab); } catch {}
   TABBTNS.forEach((x) => {
     const on = x === b;
     x.classList.toggle('on', on);
@@ -1409,6 +1785,7 @@ function showTab(b) {
   if (b.dataset.tab === 'train') { fillTrainModels(); pollCloudTrain(); }
   if (b.dataset.tab === 'lora' && !CIV.items.length) civSearch(true);
   if (b.dataset.tab === 'set') renderSettings();
+  if (b.dataset.tab === 'home') renderHome(true);
   // The shot table's pickers are populated from the image models, the LoRA list
   // and the style recipes, so those have to exist before it renders.
   if (b.dataset.tab === 'sd') {
@@ -1418,6 +1795,7 @@ function showTab(b) {
     // no project and nothing else loaded.
     quickModels();
     refreshDrama();
+    refreshManga();
   }
 }
 TABBTNS.forEach((b, i) => {
@@ -1425,7 +1803,10 @@ TABBTNS.forEach((b, i) => {
   // A tablist is one tab stop; you move between tabs with the arrow keys.
   // Without this, reaching the seventh tab means seven presses of Tab.
   b.onkeydown = (e) => {
-    const step = { ArrowRight: 1, ArrowLeft: -1, Home: -i, End: TABBTNS.length - 1 - i }[e.key];
+    // The list is vertical in the sidebar and horizontal on a narrow window;
+    // both pairs of arrows work in both.
+    const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1,
+                   Home: -i, End: TABBTNS.length - 1 - i }[e.key];
     if (step === undefined) return;
     e.preventDefault();
     const next = TABBTNS[(i + step + TABBTNS.length) % TABBTNS.length];
@@ -1959,11 +2340,12 @@ $('#onlystar').onchange = (e) => { P.set('onlystar', e.target.checked); galleryS
 $('#kindfilter').onchange = (e) => { P.set('kindfilter', e.target.value); gallerySig = ''; refreshJobs(true); };
 $('#cardsize').oninput = (e) => { P.set('cardsize', +e.target.value); document.documentElement.style.setProperty('--card', e.target.value+'px'); };
 $('#sweep').onclick = async () => {
+  if (!confirm('刪掉素材庫清單裡已經沒有的檔案？\n超過 2000 筆時，最舊的作品會被移出清單但檔案留著，這個按鈕會把那些檔案真的刪掉。')) return;
   const d = await (await fetch('/api/library/sweep', { method:'POST' })).json();
   alert(`清掉 ${d.removed} 個孤兒檔`); refreshJobs(true);
 };
 $('#clearlib').onclick = async () => {
-  if (!confirm('刪掉所有沒加星號的成品？影片檔會真的從硬碟刪掉。')) return;
+  if (!confirm('刪掉所有沒加星號、短劇也沒在用的成品？影片檔會真的從硬碟刪掉。\n（加星號的、短劇鏡頭用到的會留著）')) return;
   const r = await fetch('/api/library/clear', { method:'POST',
     headers:{'Content-Type':'application/json'}, body: JSON.stringify({ keep_starred:true }) });
   const d = await r.json();
@@ -5411,6 +5793,8 @@ async function refreshJobs(force) {
     renderRecent();
     if (!$('#tab-lib').classList.contains('hidden')) renderGallery();
     if (d.queued) $('#status').textContent = `佇列還有 ${d.queued} 個`;
+    renderQueueStatus(d.queued);
+    renderHome();
   } catch {}
 }
 async function refreshStats() {
@@ -5611,8 +5995,8 @@ function renderDramaIntro() {
       <b>${c.EXTERNAL_MEASUREMENT || 0}</b> 條是別人量的（本專案沒重現）、
       <b>${c.LOCAL_MEASUREMENT || 0}</b> 條是本專案量的，
       其餘 ${unverified} 條是產業慣例、本工具的建議、或<b>待驗證的假說</b>。
-      <b>這台機器沒有 GPU，一格影片都沒生成過</b>，所以任何關於「畫面會怎樣」
-      的說法都在最後那一類。
+      <b>畫面會怎樣，只有實際生成過才知道</b>：關於「畫面會怎樣」的說法都在最後那一類，
+      生出來的東西請自己看過再採用。
       <button class="ghost tiny" id="sdclaims">看全部主張與出處</button></div>`;
   const btn = $('#sdclaims');
   if (btn) btn.onclick = () => {
@@ -6932,6 +7316,157 @@ function wireTraining() {
   $('#trcopycmd').onclick = copy((c) => c.command);
 }
 
+/* ---------- 短劇 · 漫畫 → 影片（漫畫頁 → AI 拆分鏡 → 一個短劇專案） ----------
+   The read runs on the server, in the background, page by page; this card
+   only starts it, shows where it is, and opens the project it made. */
+let MG = { files: [], status: null, read: null, poll: null, dlpoll: null };
+
+const MG_PHASE = { running: '讀取中', done: '讀完了', error: '出錯了',
+                   blocked: '已停止（年齡界線）', stopped: '已停止' };
+
+async function refreshManga() {
+  try {
+    MG.status = await (await fetch('/api/manga')).json();
+  } catch { return; }
+  const running = (MG.status.reads || []).find((r) => r.status === 'running');
+  if (running && !MG.poll) watchManga(running.id);
+  else if (!MG.read && MG.status.reads && MG.status.reads[0]) MG.read = MG.status.reads[0];
+  renderManga();
+}
+
+function mangaReader() {
+  const st = MG.status || {};
+  return (st.readers || []).find((r) => r.id === st.default) || (st.readers || [])[0];
+}
+
+function renderManga() {
+  const st = MG.status;
+  if (!st) return;
+  const reader = mangaReader();
+  const box = $('#mgmodel');
+  let ready = true;
+  if (!reader || !reader.installed) {
+    ready = false;
+    box.innerHTML = `要先下載讀漫畫用的模型 <b>${esc(reader ? reader.label : '')}</b>
+      （${gb(reader ? reader.size : 0)}，只要下載一次）。
+      <button class="ghost tiny" id="mgdl">下載</button>
+      <span id="mgdlnote"></span>`;
+    const dl = $('#mgdl');
+    if (dl) dl.onclick = async () => {
+      dl.disabled = true;
+      const r = await fetch(`/api/manga/reader/${encodeURIComponent(reader.id)}/download`, { method: 'POST' });
+      const d = await r.json().catch(() => ({}));
+      $('#mgdlnote').innerHTML = r.ok
+        ? '已開始下載，進度在「模型」分頁。下載好這裡會自己變。'
+        : `<span class="err">${esc(d.detail || '下載沒有開始')}</span>`;
+      if (r.ok && !MG.dlpoll) MG.dlpoll = setInterval(async () => {
+        await refreshManga();
+        if (mangaReader() && mangaReader().installed) { clearInterval(MG.dlpoll); MG.dlpoll = null; }
+      }, 8000);
+    };
+  } else if (!st.tagger) {
+    ready = false;
+    box.innerHTML = `還要一個<b>看圖分析模型</b>（約 380MB）：讀之前用它檢查每一格有沒有未成年角色。
+      到「模型」分頁的「看圖分析」下載。`;
+  } else {
+    box.innerHTML = `用 <b>${esc(reader.label)}</b> 讀 · 已下載 ✓`;
+  }
+  const busy = !!(MG.read && MG.read.status === 'running');
+  $('#mggo').disabled = !ready || busy || !MG.files.length;
+  $('#mggo').title = !MG.files.length ? '先選漫畫頁' : '';
+  $('#mgstop').classList.toggle('hidden', !busy);
+  renderMangaState();
+}
+
+function renderMangaState() {
+  const r = MG.read, out = $('#mgstate');
+  if (!r) { out.innerHTML = ''; return; }
+  const cls = r.status === 'done' ? 'ok' : (['error', 'blocked'].includes(r.status) ? 'err' : '');
+  const step = r.status === 'running' && r.pages ? `（${r.page}/${r.pages} 頁）` : '';
+  let html = `<div class="banner"><b class="${cls}">${esc(MG_PHASE[r.status] || r.status)}</b>${step}
+    · 「${esc(r.title)}」<div style="margin-top:4px">${esc(r.message || '')}</div>`;
+  if ((r.blocked || []).length)
+    html += `<div class="s err" style="margin-top:4px">${r.blocked.map(esc).join('<br>')}</div>`;
+  if ((r.problems || []).length)
+    html += `<div class="s warn" style="margin-top:4px">${r.problems.map(esc).join('<br>')}</div>`;
+  if (r.status === 'done' && r.project_id)
+    html += `<div style="margin-top:8px"><button class="go" id="mgopen">打開分鏡表（${r.panels} 顆鏡頭）</button>
+      <span class="s">　下一步：檢查每顆鏡頭「影片怎麼動」，再按「一次生完」。</span></div>`;
+  out.innerHTML = html + '</div>';
+  const open = $('#mgopen');
+  if (open) open.onclick = async () => {
+    $('#sdfull').open = true;
+    await refreshDrama();
+    await openDrama(r.project_id);
+    $('#sdpick').value = r.project_id;
+    $('#sdbody').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
+}
+
+function watchManga(id) {
+  clearInterval(MG.poll);
+  const tick = async () => {
+    try {
+      const res = await fetch(`/api/manga/read/${encodeURIComponent(id)}`);
+      if (!res.ok) { clearInterval(MG.poll); MG.poll = null; MG.read = null; renderManga(); return; }
+      MG.read = await res.json();
+    } catch { return; }
+    if (MG.read.status !== 'running') {
+      clearInterval(MG.poll); MG.poll = null;
+      if (MG.read.status === 'done') refreshDrama();
+    }
+    renderManga();
+  };
+  MG.poll = setInterval(tick, 2000);
+  tick();
+}
+
+function wireManga() {
+  const drop = $('#mgdrop'), file = $('#mgfile');
+  if (!drop || !file) return;
+  const natural = (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+  const take = (list) => {
+    MG.files = [...list].filter((f) => f.type.startsWith('image/')).sort(natural);
+    $('#mgthumbs').innerHTML = MG.files.slice(0, 24).map((f, i) =>
+      `<div><img src="${URL.createObjectURL(f)}" alt=""><span>${i + 1}. ${esc(f.name)}</span></div>`).join('')
+      + (MG.files.length > 24 ? `<div class="s">…共 ${MG.files.length} 頁</div>` : '');
+    drop.classList.toggle('has', MG.files.length > 0);
+    renderManga();
+  };
+  drop.onclick = () => file.click();
+  file.onchange = () => take(file.files || []);
+  drop.ondragover = (e) => { e.preventDefault(); drop.classList.add('over'); };
+  drop.ondragleave = () => drop.classList.remove('over');
+  drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove('over'); take(e.dataTransfer.files || []); };
+  $('#mggo').onclick = async () => {
+    if (!MG.files.length) return;
+    const max = (MG.status && MG.status.max_pages) || 20;
+    if (MG.files.length > max) {
+      $('#mgstate').innerHTML = `<div class="banner err">一次最多 ${max} 頁，你選了 ${MG.files.length} 頁。分幾次讀。</div>`;
+      return;
+    }
+    const form = new FormData();
+    MG.files.forEach((f) => form.append('pages', f, f.name));
+    form.append('reading', $('#mgreading').value);
+    form.append('title', $('#mgtitle').value.trim());
+    $('#mggo').disabled = true;
+    $('#mgstate').innerHTML = '<div class="banner">上傳中…</div>';
+    const r = await fetch('/api/manga/read', { method: 'POST', body: form });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      $('#mgstate').innerHTML = `<div class="banner err">${esc(d.detail || '沒有開始')}</div>`;
+      renderManga();
+      return;
+    }
+    MG.read = d;
+    watchManga(d.id);
+  };
+  $('#mgstop').onclick = async () => {
+    if (!MG.read) return;
+    await fetch(`/api/manga/read/${encodeURIComponent(MG.read.id)}/stop`, { method: 'POST' });
+  };
+}
+
 function wireDrama() {
   $('#sdpick').onchange = () => openDrama($('#sdpick').value);
   $('#sdcreate').onclick = async () => {
@@ -8110,7 +8645,7 @@ function renderLikeness(d) {
   const styleOn = $('#packstylechk') && $('#packstylechk').checked;
   box.innerHTML = `<b>為什麼生出來跟直播/設定圖不像</b>
     <div class="s" style="margin-top:4px;opacity:.8">下面數字是查 danbooru 得到的；
-      「加權多少最好」則是<b>還沒實測的推測</b>，這個容器沒有 GPU。</div>
+      「加權多少最好」則是<b>還沒實測的推測</b>，請自己生幾張比較。</div>
     <div class="s" style="margin-top:4px">${info.why}</div>
     ${info.artist_why ? `<div class="s" style="margin-top:4px">${info.artist_why}</div>` : ''}
     ${styleOn && info.artist_tag
@@ -9092,7 +9627,7 @@ async function boot() {
   wirePosebook(); refreshPosebook();
   wirePromptTools(); refreshQuickTags(); wireSize();
   wireArtists(); refreshArtists(); wireLikeness(); wireRefs();
-  wireExperiments(); wireDrama(); wireQuick(); quickModels();
+  wireExperiments(); wireDrama(); wireQuick(); wireManga(); quickModels();
   wireTraining(); refreshTraining(); wireBasics();
   wireWorkflows(); refreshWorkflows();
   if (P.get('imode', 'plain') === 'comic') {
@@ -9317,9 +9852,11 @@ async function refreshHealth() {
     HEALTH = await (await fetch('/api/health')).json();
     $('#lightning').checked = !!HEALTH.lightning_default;
     const v = (HEALTH.gpu || {}).vram_gb;
-    $('#sub').textContent = `${HEALTH.target === 'cloud' ? '雲端 GPU 執行' : '本機執行'} · 無內容過濾 · 已安裝 ${HEALTH.installed.length}/${MODELS.length} 個模型`
-      + (v ? ` · 顯卡 ${v}GB` : '')
-      + (HEALTH.comfy.ok ? '' : ' · ComfyUI 還沒開');
+    // Short: the counts and the ComfyUI state are the status lines under the nav.
+    $('#sub').textContent = `${HEALTH.target === 'cloud' ? '雲端 GPU 執行' : '本機執行'} · 無內容過濾`;
+    $('#stmodels').textContent = `模型：已裝 ${HEALTH.installed.length}/${MODELS.length} 個`;
+    renderSideStatus();
+    renderHome();
   // The header has room for four words; the reason and the fix go in a banner
   // that is actually readable. This is the most common failure there is - the
   // app hands every job to ComfyUI and cannot start it itself - and it used to
@@ -9361,6 +9898,18 @@ async function refreshHealth() {
     }
   }
   } catch {}
+}
+wireHome();
+{
+  const want = (/^#t=(\w+)/.exec((window.location || {}).hash || '') || [])[1];
+  const btn = document.querySelector(`.tabs button[data-tab="${want && TABS.includes(want) ? want : 'home'}"]`);
+  showTab(btn);
+  // Typing or pasting an address with #t=… switches to that page too.
+  window.addEventListener('hashchange', () => {
+    const t = (/^#t=(\w+)/.exec((window.location || {}).hash || '') || [])[1];
+    const b = t && TABS.includes(t) && document.querySelector(`.tabs button[data-tab="${t}"]`);
+    if (b && !b.classList.contains('on')) showTab(b);
+  });
 }
 boot();
 setInterval(() => refreshJobs(), 1500);

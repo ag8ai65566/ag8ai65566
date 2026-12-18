@@ -38,6 +38,8 @@ NEEDED = [
     "IPAdapterModelLoader", "IPAdapterAdvanced",
     # video post-processing
     "FrameInterpolationModelLoader", "FrameInterpolate",
+    # reading comic pages with a vision-language model (mangaread.py)
+    "TextGenerateV2", "PreviewAny",
 ]
 
 # Nodes that come from custom node packages rather than core ComfyUI, so a

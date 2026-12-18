@@ -52,6 +52,7 @@ EXTRA_LORAS = ["spicy_style.safetensors", "my_style.safetensors"]
 # Post-processing models are not in any ModelDef, so they are listed directly.
 import controlnets  # noqa: E402
 import upscalers  # noqa: E402
+import mangaread  # noqa: E402
 
 
 def installed_names(folders: tuple[str, ...], only: set[str] | None) -> list[str]:
@@ -69,6 +70,7 @@ def installed_names(folders: tuple[str, ...], only: set[str] | None) -> list[str
                  if f.folder in folders)
     names.update(f.name for f in images.IPADAPTER_FILES if f.folder in folders)
     names.update(c.file.name for c in controlnets.CONTROLNETS if c.file.folder in folders)
+    names.update(r.file.name for r in mangaread.READERS if r.file.folder in folders)
     for model in registry.MODELS:
         if only is not None and model.id not in only:
             continue
@@ -134,6 +136,14 @@ class FakeComfy:
         self.uploads: list[str] = []
         self.video_bytes = b"\x00\x00\x00\x18ftypmp42FAKE-MP4-PAYLOAD"
         self.interrupts = 0
+        # What a text-generation job "answers": PreviewAny's text output, as a
+        # real ComfyUI puts it in the history. Tests set it per case.
+        self.text_reply = ""
+        self.frees = 0
+        # Who asked: the client_id each prompt came with, and the clientId each
+        # socket connected under. ComfyUI routes a job's events by that id.
+        self.prompt_clients: list[str] = []
+        self.socket_clients: list[str] = []
         self.object_info_calls = 0
 
     def app(self) -> web.Application:
@@ -147,6 +157,7 @@ class FakeComfy:
                 web.post("/interrupt", self.interrupt),
                 web.get("/ws", self.ws),
                 web.get("/history/{pid}", self.history),
+                web.post("/free", self.free),
                 web.get("/queue", self.queue),
                 web.get("/view", self.view),
             ]
@@ -171,7 +182,12 @@ class FakeComfy:
     async def prompt(self, req):
         body = await req.json()
         self.graphs.append(body["prompt"])
+        self.prompt_clients.append(str(body.get("client_id") or ""))
         return web.json_response({"prompt_id": "fake-prompt-1", "number": 1})
+
+    async def free(self, _req):
+        self.frees += 1
+        return web.json_response({})
 
     async def interrupt(self, _req):
         self.interrupts += 1
@@ -186,6 +202,7 @@ class FakeComfy:
             return web.Response(status=499)
 
     async def _ws(self, req):
+        self.socket_clients.append(req.rel_url.query.get("clientId", ""))
         ws = web.WebSocketResponse()
         await ws.prepare(req)
         before = len(self.graphs)
@@ -244,6 +261,12 @@ class FakeComfy:
         # "queued" means the job has not reached the history yet: still going.
         if self.fail in ("queued", "vanished"):
             return web.json_response({})
+        last = self.graphs[-1] if self.graphs else {}
+        shown = [n for n, node in last.items() if node.get("class_type") == "PreviewAny"]
+        if shown and self.fail != "no_output":
+            return web.json_response({"fake-prompt-1": {
+                "status": {"status_str": "success", "completed": True},
+                "outputs": {shown[0]: {"text": [self.text_reply]}}}})
         outputs = {} if self.fail == "no_output" else {
             "15": {
                 "images": [{"filename": "anim_00001.png", "subfolder": "wan", "type": "output"}],

@@ -107,6 +107,9 @@ const document = {
     return [];
   },
   createElement: (tag) => el(tag),
+  // boot() sets the card-size variable on it. Without this, boot() rejected on
+  // its first lines; the test used to exit before the rejection was reported.
+  documentElement: Object.assign(el('html'), { style: { setProperty() {} } }),
   getElementById: (id) => lookup('#' + id),
   addEventListener() {},
 };
@@ -337,4 +340,30 @@ check(String(wangot) === '49,81', `Wan stays on 4n+1 (${wangot})`);
 check(run('framesFor({fps:16}, 5)') === 81,
       'a model with no grid declared falls back to 4n+1');
 
-report();
+// ---- the home page and the sidebar status (2026-12 redesign) -------------
+set('HEALTH', { comfy: { ok: false }, target: 'local', library: {}, installed: ['a', 'b'],
+  gpu: { vram_gb: 10, dynamic_vram: 'on',
+         devices: [{ name: 'cuda:0 NVIDIA GeForce RTX 3080 : cudaMallocAsync' }] } });
+set('MODELS', [{ id: 'a', role: 'video', label: 'Wan 2.2 I2V 14B — fp8', installed: true },
+               { id: 'b', role: 'video', label: 'Wan 2.2 I2V 14B — GGUF Q4', installed: true },
+               { id: 'c', role: 'tts', label: 'TTS', installed: true }]);
+set('HOME.manga', { tagger: false, readers: [{ id: 'qwen35-9b', installed: true }] });
+noThrow('renderSideStatus()', () => run('renderSideStatus()'));
+check(run("$('#stgpu').textContent") === 'RTX 3080 · 10GB',
+      `the sidebar names the card (${run("$('#stgpu').textContent")})`);
+check(run("$('#stcomfy').textContent") === 'ComfyUI 沒有開', '…and says ComfyUI is off');
+run("$('#tab-home').classList.remove('hidden')");
+run('var __homeErr = ""');
+run("renderHome().catch((e) => { __homeErr = e.message; })");
+const ready = run("$('#homeready').innerHTML");
+check(ready.includes('ComfyUI 沒有開') && ready.includes('RTX 3080'),
+      'the home page says what is and is not ready');
+check((ready.match(/Wan 2\.2 I2V 14B/g) || []).length === 1,
+      'two quantisations of one model are listed once');
+check(ready.includes('看圖分析模型：還沒裝') && ready.includes('data-hgo="mdl"'),
+      '…and a missing model comes with a button to go and get it');
+check(!ready.includes('TTS'), '…a voice bundle is not counted as a video model');
+setImmediate(() => {
+  check(!run('__homeErr'), `renderHome() runs without throwing (${run('__homeErr') || 'clean'})`);
+  report();
+});

@@ -1470,8 +1470,10 @@ def test_image_registry() -> None:
     # built from that template one-for-one - which is not the same as having
     # been run, and the note has to keep saying so.
     check(h3.runnable, "…and now has a graph of its own")
-    check("沒有實跑驗證過" in h3.note,
-          "…which the note still says has never been run on real hardware")
+    # Since then image-to-video has run on the user's RTX 3080 (the local
+    # self-test, 2026-12-18); first/last frame has not, and the note says which.
+    check("實跑過圖生影片" in h3.note and "首尾幀還沒實跑過" in h3.note,
+          "…which the note says has run once as image-to-video, but not first/last frame")
     check(h3.methods == ("i2v", "flf"),
           f"…doing both plain and first/last frame, through one node ({h3.methods})")
     # The text encoder was the int8 build on the strength of a note claiming
@@ -7729,6 +7731,32 @@ def test_progress_phases() -> None:
     check(save_at > at, f"saving is later still ({save_at} vs {at})")
     check(save_at < 1.0, "…and 100% is reserved for actually being finished")
 
+    # Wan 2.2 14B samples twice (high-noise expert, then low-noise), and each
+    # sampler reports its own 0-100%. Seen on an RTX 3080: the bar filled,
+    # dropped back to nothing and filled again.
+    wan = registry.get("wan22-14b-q4")
+    wgraph = workflow.build(wan, registry.GenParams.defaults_for(wan), image_name="a.png",
+                            prompt="p", seed=1, width=832, height=480,
+                            available_nodes={"CreateVideo", "SaveVideo"},
+                            filename_prefix="t/w")
+    stages = server._Stages(wgraph)
+    check(stages.total == 2, f"a Wan 2.2 14B graph has two samplers ({stages.total})")
+    samplers = [n for n, node in wgraph.items()
+                if node["class_type"] in server.SAMPLER_CLASSES]
+    seen = []
+    for node_id in samplers:
+        stages.started(node_id)
+        stages.started(node_id)  # an id ComfyUI repeats is not a new stage
+        seen += [stages.fraction(v / 10) for v in range(11)]
+    check(all(b >= a for a, b in zip(seen, seen[1:])),
+          f"…and the sampling share only ever rises ({[round(x, 2) for x in seen]})")
+    check(seen[10] == 0.5 and seen[-1] == 1.0,
+          f"…half of it per sampler ({seen[10]}, {seen[-1]})")
+    single = server._Stages(graph)
+    check(single.total == 1 and single.fraction(0.5) == 0.5,
+          "a one-sampler graph reads its sampler's own percentage")
+    check(server._Stages({}).fraction(2.0) == 1.0, "…and nothing can push it past full")
+
     # An imported graph has no entry in the table; its own titles are used.
     foreign = {"9": {"class_type": "SomeCustomNode", "inputs": {},
                      "_meta": {"title": "Fancy Upscale"}}}
@@ -10577,6 +10605,540 @@ async def test_exact_sources() -> None:
         civitai.get_json, server._civitai_fetch, tags.installed = saved
 
 
+async def test_nothing_is_lost() -> None:
+    """Three ways work went missing without a word, all found by reading code.
+
+    1. Past 2000 records the library deleted the oldest one's files - starred
+       work and a short drama's accepted takes included - once per new job.
+    2. A whole-episode run held a project object across minutes of waiting
+       while page polls reloaded the store, so job ids from the fourth on were
+       added to a copy nobody saved.
+    3. One failed save in the worker's `finally` ended the only worker, and
+       every job after it stayed at "排隊中".
+    """
+    import inspect
+    import shutil
+
+    import library
+    import runner as runner_mod
+    import server
+    import shortdrama
+
+    section("nothing is lost silently")
+
+    # -- 1. the library trims its list, never the disk ----------------------
+    root = TMP / "trim"
+    shutil.rmtree(root, ignore_errors=True)
+    (root / ".thumbs").mkdir(parents=True)
+    inbox = TMP / "trim-inbox"
+    inbox.mkdir(parents=True, exist_ok=True)
+
+    def record(job_id: str, **kw) -> "library.Record":
+        r = library.Record(id=job_id, model_id="wan22-14b-q4", prompt=job_id,
+                           status=kw.pop("status", "done"), **kw)
+        r.outputs = [f"{job_id}.mp4"]
+        r.output = r.outputs[0]
+        r.thumb = f"{job_id}.jpg"
+        (root / r.output).write_bytes(b"clip")
+        (root / ".thumbs" / r.thumb).write_bytes(b"jpg")
+        return r
+
+    saved_max = library.MAX_HISTORY
+    library.MAX_HISTORY = 4
+    try:
+        lib = library.Library(root, inbox)
+        lib.in_use = lambda: {"drama1"}
+        src = record("plain0", source_name="a.png")
+        (inbox / "plain0.png").write_bytes(b"src")
+        for r in (record("star0", starred=True), src, record("drama1"),
+                  record("busy", status="running"), record("plain1"),
+                  record("plain2"), record("new0"), record("new1")):
+            lib.add(r)
+        ids = [r.id for r in reversed(lib.recent(50))]
+        check(len(ids) == 4, f"the list is held to MAX_HISTORY ({ids})")
+        check({"star0", "drama1", "busy"} <= set(ids),
+              "starred work, a drama's take and an unfinished job all stay on the list")
+        check("plain0" not in ids and "plain1" not in ids,
+              "the oldest plain records came off it")
+        check((root / "plain0.mp4").is_file() and (root / "plain1.mp4").is_file(),
+              "…and their clips are still on disk")
+        check(not (root / ".thumbs" / "plain0.jpg").exists()
+              and not (inbox / "plain0.png").exists(),
+              "only the thumbnail and source copy that served the record went with it")
+        check(lib.stats()["orphans"] >= 2,
+              "the kept files show up as orphans, for 清孤兒檔 to offer")
+
+        again = library.Library(root, inbox)
+        again.load()
+        check([r.id for r in again.recent(50)] == [r.id for r in lib.recent(50)],
+              "the trimmed list is what was saved")
+
+        def unreadable() -> set:
+            raise OSError("the projects file is locked")
+
+        stuck = library.Library(root, inbox)
+        stuck.load()
+        stuck.in_use = unreadable
+        for i in range(3):
+            stuck.add(record(f"extra{i}"))
+        check(len(stuck.order) == 7,
+              f"when the drama references cannot be read, nothing is trimmed ({len(stuck.order)})")
+        refused = ""
+        try:
+            stuck.clear()
+        except RuntimeError as exc:
+            refused = str(exc)
+        check("短劇" in refused and (root / "new0.mp4").is_file(),
+              "…and emptying the gallery refuses rather than guess")
+
+        lib.in_use = lambda: {"drama1"}
+        removed = lib.clear(keep_starred=True)
+        check([r.id for r in lib.recent(50)] and
+              {r.id for r in lib.recent(50)} == {"star0", "drama1", "busy"},
+              f"清空 keeps starred, drama and unfinished records ({removed} removed)")
+        check((root / "drama1.mp4").is_file(), "…and the drama's clip with them")
+    finally:
+        library.MAX_HISTORY = saved_max
+
+    # The server's hook reads every attempt and accepted take, and does it
+    # without reloading DRAMAS (which would swap the objects callers hold).
+    saved_dramas = server.DRAMAS
+    try:
+        store = shortdrama.ProjectStore(TMP / "trim-dramas.jsonl")
+        server.DRAMAS = store
+        project = store.create("保護測試")
+        project.shots = [shortdrama.Shot(id="s1", no=1, keyframe_jobs=["k1", "k2"],
+                                         active_keyframe="k2", video_jobs=["v1"],
+                                         active_video="v1")]
+        store.save()
+        held = store.get(project.id)
+        check(server._drama_job_ids() == {"k1", "k2", "v1"},
+              "the server protects every job a shot points at")
+        check(store.get(project.id) is held,
+              "…without swapping the project objects in DRAMAS")
+        check(server.lib.in_use is server._drama_job_ids, "and the app's library uses it")
+        project.shots[0].video_jobs.append("v2")
+        store.save()
+        check("v2" in server._drama_job_ids(),
+              "…and sees a take added since it last looked (the cache follows the file)")
+
+        # -- 2. a whole-episode run records every job on its shot -----------
+        project.shots = [shortdrama.Shot(id=f"s{i}", no=i) for i in (1, 2, 3, 4, 5)]
+        store.save()
+        run = runner_mod.Run(project=project.id, stage="keyframe", per_shot=1)
+        run.tasks = [runner_mod.Task(f"s{i}", i, "keyframe", {}) for i in (1, 2, 3, 4, 5)]
+        made = iter(f"job{i}" for i in range(1, 6))
+
+        async def poll_while_waiting(run, submitted):
+            # What the page does every three seconds while the run waits for
+            # room: `_drama_or_404` reloads the store.
+            store.load()
+            await asyncio.sleep(0)
+
+        async def fake_queue(payload):
+            store.load()
+            return next(made)
+
+        saved = (server._wait_for_room, server._queue_keyframe, server.RUNS.save)
+        server._wait_for_room, server._queue_keyframe = poll_while_waiting, fake_queue
+        server.RUNS.save = lambda: None
+        try:
+            await server._drive_run(project.id, run)
+        finally:
+            server._wait_for_room, server._queue_keyframe, server.RUNS.save = saved
+        reread = shortdrama.ProjectStore(store.path)
+        reread.load()
+        got = {s.id: list(s.keyframe_jobs) for s in reread.get(project.id).shots}
+        check(got == {f"s{i}": [f"job{i}"] for i in (1, 2, 3, 4, 5)},
+              f"every job id reaches its shot, polls or not ({got})")
+        check(run.queued == 5 and not run.failures, f"…and the run counted five ({run.queued})")
+    finally:
+        server.DRAMAS = saved_dramas
+
+    # -- 3. a failed save does not end the worker ----------------------------
+    real_save = server.lib.save
+    calls = []
+
+    def locked():
+        calls.append(1)
+        raise PermissionError(13, "The process cannot access the file", ".history.jsonl")
+
+    server.lib.save = locked
+    try:
+        check(server._save_library() is False, "a save that fails is reported, not raised")
+    finally:
+        server.lib.save = real_save
+    src = inspect.getsource(server.worker)
+    check("_save_library()" in src and "lib.save()" not in src,
+          "the worker's own saves all go through the guarded one")
+
+    # Windows' lock from a virus scanner is brief: the library waits it out.
+    real_replace = Path.replace
+    tries = []
+
+    def flaky(self, target):
+        tries.append(1)
+        if len(tries) < 3:
+            raise PermissionError(13, "locked")
+        return real_replace(self, target)
+
+    Path.replace = flaky
+    try:
+        lib.save()
+        check(len(tries) == 3 and lib.index.is_file(),
+              f"a briefly locked history file is saved on a later try ({len(tries)} tries)")
+    finally:
+        Path.replace = real_replace
+
+    # And should the worker die anyway, a new one starts.
+    started = []
+
+    async def dying():
+        started.append(1)
+        if len(started) == 1:
+            raise RuntimeError("boom")
+        await asyncio.sleep(3600)
+
+    real_worker = server.worker
+    server.worker = dying
+    try:
+        server._start_worker()
+        for _ in range(50):
+            if len(started) >= 2:
+                break
+            await asyncio.sleep(0.01)
+        check(len(started) == 2, f"a worker that died is replaced ({len(started)} started)")
+        server.app.state.worker.cancel()
+        await asyncio.sleep(0.05)
+        check(len(started) == 2, "…and one that was cancelled on purpose is not")
+    finally:
+        server.worker = real_worker
+
+
+async def test_manga_read() -> None:
+    """漫畫轉分鏡: comic pages in, a drama project with one shot per panel out.
+
+    The model is faked here - its answer is scripted - but everything around it
+    is the real code: panel finding, the numbered page, the graph checked
+    against the real node schema, the age line, and the project it writes.
+    The real model was run on the user's RTX 3080 (see mangaread.py).
+    """
+    import types as pytypes
+
+    import config
+    import mangaread
+    import pagelayout
+    import server
+    import shortdrama
+    import tags
+    from comfy_client import ComfyClient
+    from fastapi import HTTPException
+
+    section("manga pages → a shot list")
+
+    def answer(panels: list[dict], characters=None, page="雨夜裡兩個人對決。") -> str:
+        return json.dumps({"page": page, "characters": characters if characters is not None else [
+            {"name": "武士", "gender": "male", "look": "黑衣長刀", "minor": False},
+            {"name": "女忍者", "gender": "female", "look": "戴面罩", "minor": False}],
+            "panels": panels}, ensure_ascii=False)
+
+    def panel(n, **kw) -> dict:
+        base = {"n": n, "size": "近景", "who": ["武士"], "speaker": "", "still": "武士站著",
+                "motion": "雨落下，鏡頭緩慢推近", "dialogue": "", "dialogue_zh": "", "sfx": "",
+                "seconds": 3}
+        return {**base, **kw}
+
+    # -- reading the answer
+    fenced = "```json\n" + answer([
+        panel(1, size="全身", speaker="武士", dialogue="雨か…", dialogue_zh="下雨了"),
+        panel(2, size="大特寫", who=["女忍者"], dialogue="そこまでだ！", seconds=40),
+        panel(3, size="空鏡", sfx="ガキィン", seconds="x"),
+    ]) + "\n```"
+    read = mangaread.parse(fenced, 4)
+    check(len(read.panels) == 4, f"a fenced answer is read, padded to the page's 4 panels ({len(read.panels)})")
+    check(read.panels[3].missing and any("第 4" in p for p in read.problems),
+          "a panel the model skipped becomes a blank row, and the user is told which")
+    check(read.panels[1].size == "近景", "a shot size the drama tab does not know falls back to 近景")
+    check(read.panels[1].seconds == mangaread.SECONDS[1] and read.panels[2].seconds == mangaread.DEFAULT_SECONDS,
+          "seconds are clamped to what a clip can be, and a non-number gets the default")
+    trailing = mangaread.parse('{"panels": [{"n": 1, "still": "a",},],}', 1)
+    check(trailing.panels[0].still == "a", "trailing commas, the other common slip, are forgiven")
+    extra = mangaread.parse(answer([panel(1), panel(2), panel(3)]), 2)
+    check(len(extra.panels) == 2 and any("多的沒採用" in p for p in extra.problems),
+          "more panels than the page has: the extra ones are dropped and said so")
+    try:
+        mangaread.parse("Sorry, I can't help with that.", 2)
+        check(False, "an answer with no JSON is refused")
+    except mangaread.Unreadable:
+        check(True, "an answer with no JSON is refused")
+
+    # -- the age line, in what the model wrote
+    check(mangaread.blocked(read) == [], "an ordinary page passes")
+    flagged = mangaread.parse(answer([panel(1)], characters=[
+        {"name": "角色A", "gender": "female", "look": "x", "minor": True}]), 1)
+    check(any("角色A" in r for r in mangaread.blocked(flagged)), "the model's own minor flag stops it")
+    worded = mangaread.parse(answer([panel(1, still="一個小女孩在雨中奔跑")]), 1)
+    check(any("小女孩" in r for r in mangaread.blocked(worded)),
+          "a description that says 小女孩 stops it, even with the flag false")
+    english = mangaread.parse(answer([panel(1, motion="a little girl runs")]), 1)
+    check(any("little girl" in r for r in mangaread.blocked(english)), "…and so does the English")
+    fashion = mangaread.parse(answer([panel(1, still="穿著 lolita fashion 的成年女性")]), 1)
+    check(mangaread.blocked(fashion) == [],
+          "whole words only: a clothing style containing 'loli' is not a stop")
+
+    # -- into shots that pass the drama tab's integrity check
+    odd = mangaread.parse(answer([
+        panel(1, who=[], speaker="武士", dialogue="…来い。"),
+        panel(2, who=[], speaker="", dialogue="誰だ？"),
+        panel(3, who=["路人"], size="全身"),
+    ]), 3)
+    cast, keys = mangaread.build_cast([read, odd])
+    check([c.name for c in cast] == ["武士", "女忍者", "路人"] and keys["武士"] == "c1",
+          f"one cast entry per name, in order of appearance ({[c.name for c in cast]})")
+    shots = [mangaread.to_shot(mangaread.Panel(1, p, keyframe=f"k{p.n}"), keys) for p in read.panels]
+    shots += [mangaread.to_shot(mangaread.Panel(2, p), keys) for p in odd.panels]
+    check(shots[0].speaker == "c1" and shots[0].dialogue == "雨か…" and "中譯：下雨了" in shots[0].note,
+          "the speaker is the one the model named; the translation goes in the note")
+    check(shots[1].speaker == "c2", "no speaker named, one person in frame: they are the speaker")
+    check(shots[2].size == "中景" and shots[2].who == ["c1"] and "狀聲字：ガキィン" in shots[2].note,
+          "空鏡 with someone in it becomes 中景 (the drama tab blocks the contradiction)")
+    check(shots[0].active_keyframe == "k1" and shots[0].keyframe_jobs == ["k1"],
+          "the panel is the shot's accepted keyframe")
+    check("自己填" in shots[3].note, "a panel the model skipped says so in its note")
+    check(shots[4].who == ["c1"] and shots[4].speaker == "c1",
+          "someone speaking off-panel is still put in the shot")
+    check(shots[5].dialogue == "" and "誰だ？" in shots[5].note,
+          "dialogue nobody can be named for waits in the note instead of blocking the project")
+    project = shortdrama.Project(id="mg-check", cast=cast, shots=shots,
+                                 routes=shortdrama.default_routes())
+    shortdrama.normalise(project)
+    blocks = [f.zh for f in shortdrama.check_integrity(project) if f.level == "BLOCK"]
+    check(not blocks, f"a project built from the reading has no blocking problems ({blocks})")
+    tall = [mangaread.Panel(1, mangaread.PanelRead(n=1), aspect=0.6) for _ in range(3)]
+    check(mangaread.delivery_for(tall).height > mangaread.delivery_for(tall).width
+          and mangaread.delivery_for(tall).fit == "contain",
+          "mostly-tall panels deliver portrait, letterboxed rather than cropped")
+
+    # -- the page the model is shown
+    page = Image.new("RGB", (1000, 1400), "white")
+    draw = ImageDraw.Draw(page)
+    for x0, y0, x1, y1 in ((40, 40, 480, 680), (520, 40, 960, 680),
+                           (40, 720, 480, 1360), (520, 720, 960, 1360)):
+        draw.rectangle((x0, y0, x1, y1), fill=(150, 150, 150), outline="black", width=4)
+    found = pagelayout.detect(page, reading="rtl")
+    check(len(found.boxes) == 4 and found.boxes[0].x > 0.5,
+          f"a 2x2 page is four panels, the first one top RIGHT for manga ({len(found.boxes)})")
+    marked = mangaread.mark(page, found.boxes)
+    check(max(marked.size) <= mangaread.MAX_SIDE, "the page is shrunk to what the model reads")
+    corner = marked.resize(page.size).getpixel((int(found.boxes[0].x * 1000) + 40,
+                                                int(found.boxes[0].y * 1400) + 40))
+    check(corner[0] > 180 and corner[1] < 80, f"panel 1 carries its red number ({corner})")
+    check("right to left" in mangaread.prompt(4, "rtl") and "left to right" in mangaread.prompt(4, "ltr"),
+          "the instruction says which way the page reads")
+    context = mangaread.Context(story=["第一頁"], characters=[{"name": "武士", "look": "黑衣"}])
+    check("武士 (黑衣)" in mangaread.prompt(2, "rtl", context),
+          "later pages are told the names earlier pages used")
+
+    fake = FakeComfy()
+    runner, url = await start(fake.app())
+    reader = mangaread.READERS[0]
+    graph = mangaread.graph(reader.file.name, "wan-drop/x.png", "hello")
+    issues = await ComfyClient(url).validate(graph)
+    check(not issues, f"the reading graph passes the real TextGenerateV2 schema ({issues[:2]})")
+    check(graph["3"]["inputs"]["images.image1"] == ["2", 0]
+          and graph["3"]["inputs"]["sampling_mode.temperature"] < 0.5,
+          "the page fills the first image slot; sampling is on but cool")
+    wrong = await ComfyClient(url).validate(mangaread.graph("nope.safetensors", "x.png", "hi"))
+    check(any("nope.safetensors" in i for i in wrong), "a model file ComfyUI does not have is caught up front")
+
+    # -- end to end through the server, with the tagger stubbed
+    saved = (server.client, tags.installed, tags.describe)
+    weights = config.MODELS_DIR / reader.file.folder / reader.file.name
+    made_weights = not weights.exists()
+    before_records = set(server.lib.records)
+    server.DRAMAS.load()
+    before_projects = set(server.DRAMAS.items)
+    server.MANGA_READS.clear()
+
+    def upload(name: str, img: Image.Image):
+        buf = io.BytesIO()
+        img.save(buf, "PNG")
+        data = buf.getvalue()
+
+        async def read():
+            return data
+        return pytypes.SimpleNamespace(read=read, filename=name)
+
+    async def finished(state: dict) -> dict:
+        for _ in range(400):
+            current = server.MANGA_READS[state["id"]]
+            if current["status"] != "running":
+                return current
+            await asyncio.sleep(0.05)
+        return server.MANGA_READS[state["id"]]
+
+    adult = tags.Guess(general=[("1girl", 0.95), ("sword", 0.8)])
+    young = tags.Guess(general=[("1girl", 0.95), ("child", 0.9)])
+    try:
+        server.client = ComfyClient(url)
+        if made_weights:
+            sparse_file(weights, reader.file.size)
+        tags.installed = lambda _d: ["wd-vit-v3"]
+        tags.describe = lambda pic, base, *a, **k: adult
+
+        fake.text_reply = answer([panel(1, speaker="武士", dialogue="雨か…"),
+                                  panel(2, who=["女忍者"]), panel(3), panel(4, who=["武士", "女忍者"])])
+        started = json.loads((await server.manga_read(
+            [upload("page10.png", page), upload("page2.png", page)], "rtl", "", "")).body)
+        check(started["status"] == "running" and started["title"] == "page2",
+              f"pages are taken in filename order, page2 before page10 ({started['title']})")
+        done = await finished(started)
+        check(done["status"] == "done" and done["panels"] == 8,
+              f"two four-panel pages become eight shots ({done['status']}: {done['message']})")
+        project = server.DRAMAS.get(done["project_id"])
+        check(project is not None and len(project.shots) == 8, "…in a new drama project")
+        if project is not None:
+            files = [server.lib.records.get(s.active_keyframe) for s in project.shots]
+            check(all(r is not None and (config.OUTPUT_DIR / r.output).is_file() for r in files),
+                  "every shot's keyframe is a real library still, on disk")
+            check(project.shots[0].note.startswith("漫畫第 1 頁第 1 格")
+                  and project.shots[4].note.startswith("漫畫第 2 頁第 1 格"),
+                  "shots follow page and panel order")
+            check(project.delivery.fit == "contain", "letterboxed, never cropped, by default")
+            blocks = [f.zh for f in shortdrama.check_integrity(project) if f.level == "BLOCK"]
+            check(not blocks, f"the project opens with no blocking problem ({blocks})")
+            payload = server._drama_payload(project)
+            check(payload["shots"][0]["state"]["phase"] != "empty",
+                  f"the drama tab sees the keyframe as there ({payload['shots'][0]['state']['phase']})")
+
+            # The shot goes to video through the episode run's own path. That
+            # path called /api/generate as a plain function, which handed it
+            # FastAPI's Form objects as defaults: every video of every episode
+            # run failed on `lightning.lower()` - found by running a comic
+            # panel on the user's card, never caught here because nothing ran it.
+            real_missing = server.missing_reason
+            server.missing_reason = lambda *_a, **_k: None
+            try:
+                shot = project.shots[3]
+                video = server._video_payload(project, server._drama_jobs(project), shot)
+                job_id = await server._queue_video(video)
+                # Earlier sections leave their own jobs in the queue; take only ours out.
+                pending = []
+                while not server.queue.empty():
+                    pending.append(server.queue.get_nowait())
+                for item in pending:
+                    if item[0] != job_id:
+                        server.queue.put_nowait(item)
+                record = server.lib.get(job_id)
+                check(any(item[0] == job_id for item in pending)
+                      and record is not None and record.kind == "video",
+                      f"an episode run's video step queues a real job (it used to crash) "
+                      f"({len(pending)} queued, {getattr(record, 'kind', None)})")
+                check(record is not None and record.settings == {
+                          "interpolate": 1, "interpolate_model": "", "upscaler": ""},
+                      f"…with the defaults /api/generate would have used ({record.settings if record else None})")
+                check(server._form_defaults(server.generate)["lightning"] == "",
+                      "every Form default resolves to its plain value")
+            finally:
+                server.missing_reason = real_missing
+        reads = [g for g in fake.graphs if any(n["class_type"] == "TextGenerateV2" for n in g.values())]
+        check(len(reads) == 2, f"one model call per page ({len(reads)})")
+        if len(reads) == 2:
+            first, second = (next(n for n in g.values() if n["class_type"] == "TextGenerateV2")
+                             for g in reads)
+            check("right to left" in first["inputs"]["prompt"]
+                  and "Story so far" in second["inputs"]["prompt"],
+                  "the second page is read knowing what the first one said")
+        check(fake.frees >= 1, "the model is unloaded afterwards, so the video model has the card")
+        # The reader calls ComfyUI directly, beside the job worker. ComfyUI
+        # keeps one socket per client id, so a shared id would have left one of
+        # the two listening on a socket that never hears another event.
+        ids = [c for c in fake.prompt_clients if c]
+        check(len(ids) >= 2 and len(set(ids)) == len(ids),
+              f"every run queues under a client id of its own ({len(set(ids))} of {len(ids)})")
+        check(set(ids) <= set(fake.socket_clients),
+              "…and listens on a socket under that same id")
+        status = json.loads((await server.manga_status()).body)
+        check(status["reads"][0]["id"] == started["id"] and status["readers"][0]["installed"],
+              "the status lists the read and the installed reader")
+
+        # The age line: a stop saves nothing at all.
+        tags.describe = lambda pic, base, *a, **k: young
+        records_now, projects_now = set(server.lib.records), set(server.DRAMAS.items)
+        graphs_before = len(fake.graphs)
+        stopped = await finished(json.loads((await server.manga_read(
+            [upload("p.png", page)], "rtl", "", "")).body))
+        check(stopped["status"] == "blocked" and any("child" in b for b in stopped["blocked"]),
+              f"a panel the tagger calls a child stops the read ({stopped['status']})")
+        check(set(server.lib.records) == records_now and set(server.DRAMAS.items) == projects_now,
+              "…before anything is saved: no keyframe, no project")
+        check(len(fake.graphs) == graphs_before, "…and before the model is ever asked")
+
+        tags.describe = lambda pic, base, *a, **k: adult
+        fake.text_reply = answer([panel(n) for n in range(1, 5)], characters=[
+            {"name": "角色A", "gender": "female", "look": "x", "minor": True}])
+        flagged = await finished(json.loads((await server.manga_read(
+            [upload("p.png", page)], "rtl", "", "")).body))
+        check(flagged["status"] == "blocked" and set(server.lib.records) == records_now,
+              "the model's minor flag stops it too, with nothing saved")
+
+        fake.text_reply = "I cannot describe this image."
+        asked = len(fake.graphs)
+        broken = await finished(json.loads((await server.manga_read(
+            [upload("p.png", page)], "rtl", "", "")).body))
+        check(broken["status"] == "error" and "讀不懂" in broken["message"]
+              and len(fake.graphs) - asked == 2,
+              f"an answer that is not JSON is retried once, then reported ({broken['message'][:30]})")
+
+        # Refusals up front.
+        for args, why, want in (
+                (("rtl", "", "nope"), "an unknown reader", "不認識"),
+                (("sideways", "", ""), "a reading direction that is not rtl/ltr", "閱讀方向")):
+            try:
+                await server.manga_read([upload("p.png", page)], *args)
+                check(False, f"{why} is refused")
+            except HTTPException as exc:
+                check(want in str(exc.detail), f"{why} is refused ({exc.detail[:24]})")
+        tags.installed = lambda _d: []
+        try:
+            await server.manga_read([upload("p.png", page)], "rtl", "", "")
+            check(False, "no tagger, no reading")
+        except HTTPException as exc:
+            check("未成年" in str(exc.detail), "no tagger, no reading: the age check is not optional")
+        tags.installed = lambda _d: ["wd-vit-v3"]
+        real_installed = mangaread.installed
+        mangaread.installed = lambda _d: []
+        try:
+            await server.manga_read([upload("p.png", page)], "rtl", "", "")
+            check(False, "the reader not downloaded is refused")
+        except HTTPException as exc:
+            check("下載" in str(exc.detail), "the reader not downloaded is refused, saying where to get it")
+        finally:
+            mangaread.installed = real_installed
+
+        # The page's card is there and wired.
+        html = (ROOT / "app" / "static" / "index.html").read_text(encoding="utf-8")
+        check(all(f'id="{i}"' in html for i in ("mgdrop", "mgfile", "mgreading", "mggo", "mgstop", "mgstate")),
+              "the 短劇 tab has the comic card")
+        check("refreshManga();" in html and "wireManga();" in html, "…refreshed with the tab and wired once")
+    finally:
+        server.client, tags.installed, tags.describe = saved
+        server.MANGA_READS.clear()
+        for job_id in set(server.lib.records) - before_records:
+            record = server.lib.records.pop(job_id)
+            for name in (record.output, record.thumb):
+                if name:
+                    for folder in (config.OUTPUT_DIR, server.lib.thumbs):
+                        (folder / name).unlink(missing_ok=True)
+        server.DRAMAS.load()
+        for project_id in set(server.DRAMAS.items) - before_projects:
+            server.DRAMAS.delete(project_id)
+        server.DRAMAS.save()
+        if made_weights:
+            weights.unlink(missing_ok=True)
+        await runner.cleanup()
+
+
 async def test_reattach() -> None:
     """Work ComfyUI finished while this app was not listening is collected.
 
@@ -10637,7 +11199,9 @@ async def test_reattach() -> None:
         import inspect
         src = inspect.getsource(server.run_job)
         check("on_queued=queued" in src, "run_job registers the queued callback")
-        check("record.prompt_id = prompt_id" in src and "lib.save()" in src,
+        # Through the guarded save: a locked history file must not turn a job
+        # ComfyUI accepted into a failure here.
+        check("record.prompt_id = prompt_id" in src and "_save_library()" in src,
               "…and the id is persisted straight away, not kept in a local")
         check("prompt_id" in {f for f in library.Record.__dataclass_fields__},
               "…into a real field, so `asdict` writes it without being told")
@@ -10983,7 +11547,9 @@ def test_git_stderr_is_not_an_error() -> None:
         path = work / f"{label}.ps1"
         path.write_text(harness, encoding="utf-8")
         done = subprocess.run(
-            [pwsh, "-NoProfile", "-File", str(path)],
+            # As update.bat runs it: a stock Windows (policy Restricted) refuses
+            # any .ps1 run without this, which is not the behaviour under test.
+            [pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(path)],
             capture_output=True, text=True, timeout=120,
             env={**os.environ, "PATH": f"{work / 'bin'}{os.pathsep}{os.environ['PATH']}"},
         )
@@ -11662,6 +12228,8 @@ async def main() -> int:
     await test_review_regressions()
     test_progress_phases()
     await test_reattach()
+    await test_manga_read()
+    await test_nothing_is_lost()
     await test_cloud()
     await test_reverse()
     await test_new_image_families()
