@@ -8,6 +8,9 @@ requests==2.32.3
 # installed; the exact-metadata reader needs nothing beyond pillow.
 onnxruntime==1.28.0
 numpy>=1.26,<3
+# Manga to anime (app/anime.py): finding speech balloons. Unpinned, because the
+# same venv usually runs ComfyUI too and its packages already pull scipy in.
+scipy>=1.11
 # Only for importing a PDF of prompt examples; every other format
 # (txt/md/csv/json/docx) is handled with the standard library.
 pypdf==6.16.1

@@ -33,6 +33,11 @@ def explain(exc: BaseException, base_url: str = "") -> str:
     if isinstance(exc, asyncio.TimeoutError):
         return (f"等 ComfyUI（{where}）回應等太久了。它可能還在載入模型 —— "
                 "第一次載入大模型會花好幾分鐘，等它那邊不再跳訊息之後再試一次。")
+    if isinstance(exc, OSError) and getattr(exc, "filename", None):
+        # A file this app could not read or write - a thumbnail folder gone,
+        # a file locked by another program. Also an OSError, and it used to
+        # be reported as "you have not installed ComfyUI" (found on the 3080).
+        return f"讀寫檔案時出錯：{exc.strerror or exc}（{exc.filename}）。"
     if isinstance(exc, (aiohttp.ClientConnectorError, ConnectionRefusedError, OSError)):
         # Ask the module that actually looks at the disk. This used to hold its
         # own copy of the advice, naming `run_nvidia_gpu.bat` - a file the

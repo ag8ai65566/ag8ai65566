@@ -1141,7 +1141,13 @@
       <input type="file" id="qkfile" accept="image/*" hidden>
 
       <textarea id="qkprompt" aria-label="影片指令" style="margin-top:10px"
-        placeholder="想讓它怎麼動？例如：她慢慢轉頭看向鏡頭，頭髮被風吹動，鏡頭緩慢推近"></textarea>
+        placeholder="想讓它怎麼動？例如：她轉身朝門口跑去，裙襬甩起來，鏡頭跟著向右橫移"></textarea>
+      <div class="row" style="margin-top:6px;gap:8px;align-items:center;flex-wrap:wrap">
+        <button class="ghost tiny" id="qksuggest"
+          title="這台電腦的看圖模型看這張圖，寫一句具體的動作（誰、動哪裡、往哪、多快、鏡頭怎麼走）。有先寫一點的話，會照你的意思擴寫。">
+          AI 幫我寫動作</button>
+        <span class="s" id="qksuggestnote">寫得越具體（誰、動哪裡、往哪、多快）動作越大；只寫「動起來」通常只會眨眼。</span>
+      </div>
 
       <div class="row" style="margin-top:8px">
         <label class="f" style="flex:1;min-width:260px">模型
@@ -1158,10 +1164,21 @@
     <!-- Comic pages in, a shot list out. Above the planner because it ends
          in one: a project whose shots are the panels. -->
     <div class="card" id="mgcard" style="margin-top:12px">
-      <h2 style="margin-top:0">漫畫 → 影片<span class="s">　丟幾頁漫畫進來，AI 幫你拆成分鏡</span></h2>
+      <h2 style="margin-top:0">漫畫 → 動畫<span class="s">　丟幾頁漫畫進來，AI 幫你拆成分鏡、做成動畫</span></h2>
       <div class="s">選幾頁漫畫 → 這台電腦上的看圖模型找出每一格、讀對白、想好每一格要怎麼動 →
-        自動開一個短劇專案，<b>每一格就是一顆鏡頭的第一幀</b>。之後在下面「排一整集」檢查分鏡、
-        一次生完、接成一支影片。<b>全程在你自己的電腦跑，圖不會送到任何雲端服務。</b></div>
+        自動開一個短劇專案。之後在下面「排一整集」檢查分鏡、一次生完、接成一支影片。
+        <b>全程在你自己的電腦跑，圖不會送到任何雲端服務。</b></div>
+      <div class="row" style="margin-top:8px;gap:12px;flex-wrap:wrap" role="radiogroup" aria-label="做成什麼樣子">
+        <label class="chk" style="flex:1;min-width:260px;align-items:flex-start">
+          <input type="radio" name="mgstyle" value="anime" checked>
+          <span><b>做成動畫（建議）</b><br><span class="s">拿掉對話框、每一格重新畫成<b>彩色 16:9 動畫畫面</b>
+            （構圖照原格），角色整集同一套配色；連續動作的兩格用首尾幀把中間的動作補出來。
+            要先有：NoobAI-XL 或 Illustrious、ControlNet Union Promax、Wan 2.2 I2V 14B。</span></span></label>
+        <label class="chk" style="flex:1;min-width:260px;align-items:flex-start">
+          <input type="radio" name="mgstyle" value="panels">
+          <span><b>原圖直接動</b><br><span class="s">每一格原封不動當第一幀，讓紙上的人物動起來。
+            比較快，但對話框還在、黑白的、格子是什麼形狀影片就是什麼形狀。</span></span></label>
+      </div>
 
       <div id="mgdrop" style="margin-top:10px">
         <strong>把漫畫頁拖進來（可以一次很多頁）</strong>
@@ -1189,7 +1206,11 @@
         <div class="s" style="margin-top:6px;line-height:1.7">
           ・<b>格子</b>：整齊的格線抓得準；斜格、破格、滿版跨頁可能抓錯，讀完在分鏡表裡刪改就好。<br>
           ・<b>對白</b>：會照抄對話框原文，翻譯和狀聲字放在每顆鏡頭的備註。小字、手寫字可能讀錯。<br>
-          ・<b>對話框</b>：目前<b>不會擦掉</b>，影片裡對話框會跟著畫面動。黑白漫畫也不會自動上色。<br>
+          ・<b>對話框</b>：「做成動畫」會找出對話框、旁白框，從線稿上拿掉，重畫時那裡會補上背景。
+            <b>直接畫在圖上、沒有框的字</b>（多數狀聲字）找不到，重畫後可能留下看不懂的字形。
+            「原圖直接動」不會擦掉任何字。<br>
+          ・<b>上色</b>：黑白漫畫沒有顏色資訊，角色的髮色、眼睛、衣服顏色是模型<b>幫你決定</b>的，
+            整集用同一套；不喜歡就到分鏡表的角色欄改「服裝」那一格。<br>
           ・<b>速度</b>：在 RTX 3080 上，第一頁約一分鐘（要先載入 7GB 的模型），之後每頁約 10 秒。
             讀完會把模型從顯卡卸下來，不佔接下來生影片的空間。<br>
           ・<b>年齡界線</b>：每一格都會先檢查。看起來有未成年角色，整份停止、什麼都不存。<br>
@@ -1279,6 +1300,9 @@
               <option value="4">4 個</option>
             </select></label>
           <button class="ghost tiny hidden" id="sdrunstop">停止</button>
+          <button class="ghost tiny" id="sdtakefirst"
+            title="還沒採用的鏡頭，各採用它第一張跑完的關鍵幀（影片階段就是第一支影片）。已經採用的不會動。">
+            還沒挑的都先用第一張</button>
           <div class="spacer"></div>
           <button class="go" id="sdjoin">③ 接成一支影片</button>
         </div>
@@ -3200,7 +3224,7 @@ async function renderSettings() {
 
   $('#setpullcomfy').onclick = async (e) => {
     e.target.disabled = true;
-    $('#setpullout').textContent = '更新中…（第一次可能要一兩分鐘）';
+    $('#setpullout').textContent = '更新中…（有新版時還要裝它要的套件，可能要幾分鐘）';
     try {
       const r = await fetch('/api/updates/comfy/pull', { method:'POST' });
       const d = await r.json();
@@ -6181,6 +6205,25 @@ function wireQuick() {
     quickModelChanged();
   };
   $('#qkgo').onclick = quickGenerate;
+  $('#qksuggest').onclick = async () => {
+    const btn = $('#qksuggest'), note = $('#qksuggestnote');
+    if (!QK.file) { note.innerHTML = '<span class="bad">先放一張圖。</span>'; return; }
+    btn.disabled = true;
+    note.textContent = '這台電腦的看圖模型在看圖…（第一次要先載入模型，約一分鐘）';
+    const body = new FormData();
+    body.append('image', QK.file);
+    body.append('hint', $('#qkprompt').value.trim());
+    try {
+      const r = await fetch('/api/motion/suggest', { method: 'POST', body });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.detail || r.statusText);
+      $('#qkprompt').value = d.motion;
+      note.textContent = '寫好了，可以直接改。不滿意就再按一次。';
+    } catch (e) {
+      note.innerHTML = `<span class="bad">${esc(e.message)}</span>`;
+    }
+    btn.disabled = false;
+  };
 }
 
 async function quickGenerate() {
@@ -6450,7 +6493,7 @@ function collectDrama() {
       motion: s.motion || '',
       dialogue: row.querySelector('.sd2').value.trim(),
       method: row.querySelector('.sm2').value,
-      extra: s.extra || '', note: s.note || '',
+      extra: s.extra || '', note: s.note || '', flow: !!s.flow,
     };
   });
   const routes = {};
@@ -6691,9 +6734,11 @@ async function planShot(shotId) {
         ? '<button class="ghost tiny" id="sdtovid">用採用的關鍵幀做影片</button>'
         : '<span class="s">（先採用一張關鍵幀，才能做影片）</span>'}
       ${(SD.methods[shot.method] || {}).needs_endframe
-        ? `<button class="ghost tiny" id="sdtoend">生結束幀</button>
+        ? `<label class="chk" title="動作直接接到下一顆：影片從這顆的關鍵幀動到下一顆採用的關鍵幀">
+             <input type="checkbox" id="sdflow" ${shot.flow ? 'checked' : ''}> 結束幀用下一顆的關鍵幀</label>
+           ${shot.flow ? '' : `<button class="ghost tiny" id="sdtoend">生結束幀</button>
            <label class="chk"><input type="file" id="sdupendfile" accept="image/*" hidden>
-             <button class="ghost tiny" id="sdupend">結束幀用我自己的圖</button></label>` : ''}
+             <button class="ghost tiny" id="sdupend">結束幀用我自己的圖</button></label>`}` : ''}
       <label class="chk" title="這顆鏡頭的聲音軌 —— 合成整集的時候會蓋上去，不會進生成">
         <input type="file" id="sdaudiofile" accept="audio/*" hidden>
         <button class="ghost tiny" id="sdaudio">上傳音檔</button></label>
@@ -6795,27 +6840,16 @@ async function planShot(shotId) {
     genStatus(`排入 ${n} 個…`);
     let queued = 0;
     try {
-      for (let i = 0; i < n; i++) {
-        const r = await fetch('/api/image/generate', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            model: p.keyframes.model_id,
-            prompt: d.prompt, negative: d.negative || '',
-            width: p.keyframes.width, height: p.keyframes.height,
-            batch: 1, seed: -1,
-            // The character LoRAs this shot's cast carries, at full strength -
-            // the same list the plan panel shows above.
-            loras: (d.loras || []).map((name) => ({ name, strength: 1.0, strength_clip: 1.0 })),
-          }),
-        });
-        const out = await r.json();
-        if (!r.ok) throw new Error(out.detail || r.statusText);
-        await fetch(
-          `/api/drama/${encodeURIComponent(p.id)}/shot/${encodeURIComponent(shotId)}/attach`,
-          { method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ stage: 'keyframe', job: out.id }) });
-        queued++;
-      }
+      // The server builds the request the same way the whole-episode run
+      // does: shape, style recipe, the cast's LoRAs and, for a shot made
+      // from a manga panel, its line art.
+      const r = await fetch(
+        `/api/drama/${encodeURIComponent(p.id)}/shot/${encodeURIComponent(shotId)}/keyframe`,
+        { method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ count: n }) });
+      const out = await r.json();
+      if (!r.ok) throw new Error(out.detail || r.statusText);
+      queued = (out.queued || []).length;
       genStatus(`已排入 ${queued} 個，跑完會出現在上面`);
       watchShot(shotId);
     } catch (e) {
@@ -6829,12 +6863,6 @@ async function planShot(shotId) {
     // Sending only the keyframe for a first/last-frame shot would produce a
     // perfectly good video that is not the one asked for, and nothing after
     // this point would notice the difference.
-    const meth = SD.methods[shot.method];
-    if (meth && meth.needs_endframe) {
-      genStatus('「首尾幀」要把兩張圖送進另一種工作流，這個 app 還沒有那個工作流。'
-                + '把這顆改成「圖生影片」，或到 ComfyUI 用官方首尾幀範本生成後掛回來。', true);
-      return;
-    }
     const route = d.plan.route;
     const model = (MODELS || []).find((m) => m.id === (route && route.model_id));
     if (!model || !model.runnable) {
@@ -6842,8 +6870,6 @@ async function planShot(shotId) {
                 + '這裡跑不了 —— 要到 ComfyUI 生成，或在第 0 步換一個模型。', true);
       return;
     }
-    const src = ((p.jobs || {})[st.stages.keyframe.active] || {}).output;
-    if (!src) { genStatus('找不到那張採用的關鍵幀。', true); return; }
     const motion = (d.video && d.video.prompt) || '';
     if (!motion) { genStatus('先填「影片怎麼動」，不然不知道要它動什麼。', true); return; }
     const n = Math.min(+($('#sdbatch') || {}).value || 1, 4);
@@ -6851,23 +6877,15 @@ async function planShot(shotId) {
     genStatus(`排入 ${n} 個影片…`);
     let queued = 0;
     try {
-      const blob = await (await fetch(src)).blob();
-      for (let i = 0; i < n; i++) {
-        const body = new FormData();
-        body.append('image', new File([blob], 'keyframe.png', { type: blob.type || 'image/png' }));
-        body.append('prompt', motion);
-        body.append('model', route.model_id);
-        body.append('seconds', String(shot.seconds));
-        body.append('seed', '-1');
-        const r = await fetch('/api/generate', { method: 'POST', body });
-        const out = await r.json();
-        if (!r.ok) throw new Error(out.detail || r.statusText);
-        await fetch(
-          `/api/drama/${encodeURIComponent(p.id)}/shot/${encodeURIComponent(shotId)}/attach`,
-          { method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ stage: 'video', job: out.id }) });
-        queued++;
-      }
+      // The server picks the start frame, and for 首尾幀 the end frame -
+      // the next shot's keyframe when this one flows into it.
+      const r = await fetch(
+        `/api/drama/${encodeURIComponent(p.id)}/shot/${encodeURIComponent(shotId)}/video`,
+        { method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ count: n }) });
+      const out = await r.json();
+      if (!r.ok) throw new Error(out.detail || r.statusText);
+      queued = (out.queued || []).length;
       genStatus(`已排入 ${queued} 個影片。影片很慢，可以先去做別的。`);
       watchShot(shotId);
     } catch (e) {
@@ -7006,6 +7024,12 @@ async function planShot(shotId) {
     vid.disabled = false;
   };
   if ($('#sdtoend')) $('#sdtoend').onclick = hand('endframe');
+  if ($('#sdflow')) $('#sdflow').onchange = async () => {
+    const target = (SD.open.shots || []).find((x) => x.id === shotId);
+    if (!target) return;
+    target.flow = $('#sdflow').checked;
+    await saveDrama(true);
+  };
   $('#sdplanclose').onclick = () => { box.classList.add('hidden'); SD.pending = null; };
 }
 
@@ -7472,6 +7496,7 @@ function wireManga() {
     MG.files.forEach((f) => form.append('pages', f, f.name));
     form.append('reading', $('#mgreading').value);
     form.append('title', $('#mgtitle').value.trim());
+    form.append('style', (document.querySelector('input[name="mgstyle"]:checked') || {}).value || 'anime');
     $('#mggo').disabled = true;
     $('#mgstate').innerHTML = '<div class="banner">上傳中…</div>';
     const r = await fetch('/api/manga/read', { method: 'POST', body: form });
@@ -7548,6 +7573,23 @@ function wireDrama() {
   };
   $('#sdrunkf').onclick = startRun('keyframe');
   $('#sdrunvid').onclick = startRun('video');
+  $('#sdtakefirst').onclick = async () => {
+    // Which stage: videos once every shot has a keyframe accepted, else keyframes.
+    const shots = (SD.open && SD.open.shots) || [];
+    const stage = shots.length && shots.every((x) => x.active_keyframe) ? 'video' : 'keyframe';
+    const r = await fetch(`/api/drama/${encodeURIComponent(SD.open.id)}/accept-first`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ stage }),
+    });
+    const d = await r.json();
+    if (!r.ok) { runNote(d.detail || r.statusText, true); return; }
+    SD.open = d;
+    SD.projects = SD.projects.map((x) => x.id === SD.open.id ? SD.open : x);
+    renderDramaBody();
+    runNote(d.accepted
+      ? `採用了 ${d.accepted} 顆鏡頭的第一張${stage === 'video' ? '影片' : '關鍵幀'}。不滿意的到那顆鏡頭裡換。`
+      : `沒有可以採用的：還沒挑的鏡頭都還沒有跑完的${stage === 'video' ? '影片' : '關鍵幀'}。`);
+  };
   $('#sdrunstop').onclick = async () => {
     await fetch(`/api/drama/${encodeURIComponent(SD.open.id)}/run/stop`, { method: 'POST' });
     watchRun();

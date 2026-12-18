@@ -14,8 +14,10 @@ import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import aiohttp
+
 import registry
 from registry import ModelDef, ModelFile
 
@@ -67,6 +69,19 @@ def hf_token() -> str:
     return (os.environ.get("HF_TOKEN") or "").strip()
 
 
+KEY_HOSTS = ("civitai.com",)
+
+
+def key_host(url: str) -> bool:
+    """May a CivitAI key be sent to this URL? https to civitai.com only."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    host = (parts.hostname or "").lower().rstrip(".")
+    return parts.scheme == "https" and any(host == h or host.endswith("." + h) for h in KEY_HOSTS)
+
+
 def headers_for(file: ModelFile | RemoteFile) -> dict:
     """Auth for the request, if the destination needs any.
 
@@ -76,7 +91,14 @@ def headers_for(file: ModelFile | RemoteFile) -> dict:
     anywhere, and attaching the user's token to an arbitrary host would leak it.
     """
     if isinstance(file, RemoteFile):
-        return file.header_dict
+        headers = file.header_dict
+        if not key_host(file.url):
+            # The URL of a CivitAI download comes from the page. The key that
+            # rides with it is CivitAI's, so it goes to CivitAI and nowhere
+            # else - whatever the page sent (aiohttp already drops it on a
+            # redirect to another host).
+            headers = {k: v for k, v in headers.items() if k.lower() != "authorization"}
+        return headers
     token = hf_token()
     return {"Authorization": f"Bearer {token}"} if token else {}
 
@@ -98,6 +120,40 @@ def _auth_error(file: ModelFile | RemoteFile, status: int) -> str:
     return (f"HTTP {status}：token 有了但 `{file.repo}` 還是拒絕。"
             f"多半是還沒在 https://huggingface.co/{file.repo} 頁面上按同意授權 —— "
             "gated 倉庫兩件事都要做。也可能是 token 沒有 read 權限。")
+
+
+class _Busy(Exception):
+    """The server said "not now" (429, 5xx): worth waiting and asking again."""
+
+    def __init__(self, status: int, wait: float) -> None:
+        super().__init__(f"HTTP {status}")
+        self.status = status
+        self.wait = wait
+
+
+# Hugging Face and CivitAI both answer a busy moment with 429 or a 5xx. Every
+# one of those used to end the whole download on the spot, in English.
+BUSY = {408, 425, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524}
+ATTEMPTS = 6
+
+
+def _retry_after(response, attempt: int) -> float:
+    """The server's Retry-After when it gives one (seconds form), capped."""
+    try:
+        said = float(response.headers.get("Retry-After", ""))
+    except (TypeError, ValueError):
+        said = 0.0
+    return min(max(said, 2.0 ** attempt), 120.0)
+
+
+def _http_error(file, status: int) -> str:
+    """A refusal that waiting will not fix, in words."""
+    if status == 404:
+        return (f"HTTP 404：伺服器上找不到 {file.name}。可能是作者改了檔名或刪掉了；"
+                "到模型頁面確認，或等這個 app 更新。")
+    if status == 410:
+        return f"HTTP 410：{file.name} 已經被下架了。"
+    return f"HTTP {status}：伺服器拒絕下載 {file.name}。"
 
 
 # Left free on top of what a download needs: ComfyUI writes temp files and
@@ -490,7 +546,7 @@ class Manager:
         if existing:
             headers["Range"] = f"bytes={existing}-"
 
-        for attempt in range(5):
+        for attempt in range(ATTEMPTS):
             try:
                 # No total timeout (files run to 30GB), but a stalled socket
                 # must fail fast enough to retry rather than wedge the queue.
@@ -500,8 +556,10 @@ class Manager:
                         break  # already complete
                     if response.status in (401, 403):
                         raise RuntimeError(_auth_error(state.file, response.status))
+                    if response.status in BUSY:
+                        raise _Busy(response.status, _retry_after(response, attempt))
                     if response.status not in (200, 206):
-                        raise RuntimeError(f"HTTP {response.status} for {state.file.name}")
+                        raise RuntimeError(_http_error(state.file, response.status))
                     # Learn the real size when the catalogue did not know it.
                     if not state.file.size:
                         declared = response.content_length or 0
@@ -518,7 +576,7 @@ class Manager:
                             fh.write(chunk)
                             state.done += len(chunk)
                 break
-            except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+            except (_Busy, aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
                 if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
                     # Retrying cannot help, and "[Errno 28]" tells nobody what
                     # to do. The .part file stays, so the next try resumes.
@@ -526,11 +584,19 @@ class Manager:
                     state.message = ("硬碟滿了，下載停在這裡。已經下載的部分會保留：清出空間後再按一次下載，"
                                      "會從停下的地方接著下載。")
                     raise RuntimeError(state.message) from exc
-                if attempt == 4:
+                if attempt == ATTEMPTS - 1:
                     state.status = "error"
-                    state.message = str(exc)
-                    raise
-                await asyncio.sleep(2 ** attempt)
+                    if isinstance(exc, _Busy):
+                        state.message = (f"下載伺服器一直很忙（HTTP {exc.status}），試了 {ATTEMPTS} 次都沒成功。"
+                                         "已經下載的部分會保留：過一陣子再按一次下載，會接著下載。")
+                    else:
+                        state.message = ("網路一直斷線，試了好幾次都沒成功。已經下載的部分會保留："
+                                         f"網路穩了再按一次下載，會接著下載。（原文：{type(exc).__name__}: {exc}）")
+                    raise RuntimeError(state.message) from exc
+                wait = exc.wait if isinstance(exc, _Busy) else 2 ** attempt
+                state.message = (f"伺服器忙（HTTP {exc.status}），{wait:.0f} 秒後再試…"
+                                 if isinstance(exc, _Busy) else f"連線中斷，{wait:.0f} 秒後接著下載…")
+                await asyncio.sleep(wait)
                 existing = part.stat().st_size if part.exists() else 0
                 state.done = existing
                 headers = dict(headers_for(state.file))
@@ -553,6 +619,7 @@ class Manager:
 
         part.replace(target)
         state.status = "done"
+        state.message = ""
         state.done = state.file.size or actual
 
         # Keep trigger words etc. next to the weights, so the UI can show them

@@ -153,7 +153,10 @@ METHODS: dict[str, Method] = {m.id: m for m in (
 # now fails if any default here points at a model that cannot do its method.
 DEFAULT_ROUTE_MODEL = {
     "i2v": "hy15-720p",
-    "flf": "minimax-h3",
+    # Wan 2.2 14B Q4 since 2026-12-18: the same I2V weights take a last frame
+    # (WanFirstLastFrameToVideo), and Q4 is what a 10-12GB card runs. H3 needs
+    # 24GB and a 21GB download for the same job.
+    "flf": "wan22-14b-q4",
     # No graph here for either of these; they run through a workflow the user
     # imports. The default names the model that actually does the job, so the
     # page can say what is missing rather than point somewhere else.
@@ -322,6 +325,14 @@ class Shot:
     active_video: str = ""
     active_audio: str = ""
     note: str = ""
+    # 漫畫 → 動畫. `flow`: this shot's action carries straight on into the next
+    # shot's frame, so a first-and-last-frame shot takes the NEXT shot's
+    # accepted keyframe as its end - no end frame of its own to make. `guide`:
+    # the panel's line art (a file in the staging folder) that the keyframe is
+    # redrawn from, through ControlNet. Neither comes from the browser's table:
+    # `guide` is copied over like the jobs are, see carry_over.
+    flow: bool = False
+    guide: str = ""
 
     def jobs_for(self, stage: str) -> list[str]:
         return {"keyframe": self.keyframe_jobs, "endframe": self.endframe_jobs,
@@ -347,6 +358,7 @@ class Shot:
         for stage in STAGES:
             self.jobs_for(stage)[:] = list(prior.jobs_for(stage))
             self.set_active(stage, prior.active_for(stage))
+        self.guide = prior.guide
         return self
 
     def set_active(self, stage: str, job_id: str) -> None:
@@ -557,7 +569,7 @@ def check_integrity(project: Project) -> list[Finding]:
                            "這個欄位決定提詞最前面的人數 tag（1girl／1boy／1other）。"))
 
     known = {c.key for c in project.cast}
-    for shot in shots:
+    for index, shot in enumerate(shots):
         n = shot.no
         if not (shot.seconds and shot.seconds > 0) or shot.seconds != shot.seconds:
             out.append(Finding("shot-seconds", claims.BLOCK,
@@ -597,7 +609,9 @@ def check_integrity(project: Project) -> list[Finding]:
             out.append(Finding("shot-speaker-absent", claims.BLOCK,
                                f"第 {n} 顆指定的說話者不在這顆的出場角色裡。", shots=[n]))
         method = METHODS.get(shot.method)
-        if method and method.needs_endframe and not (
+        # A shot that flows into the next ends on the next shot's keyframe.
+        flows_on = shot.flow and index + 1 < len(shots)
+        if method and method.needs_endframe and not flows_on and not (
                 shot.endframe_jobs or shot.active_endframe):
             out.append(_claim_finding(
                 "shot-no-endframe", "wan22.flf_uses_i2v_weights",
@@ -881,8 +895,8 @@ def check_claims(project: Project, *, installed: set[str] | None = None
             out.append(Finding(
                 "no-flf-graph", claims.BLOCK,
                 f"{len(flf)} 顆鏡頭用「首尾幀」，但這條路線的模型吃不了第二張圖。",
-                "目前只有 **MiniMax H3** 做得到首尾幀（同一個節點多接一張圖）。"
-                "在第 0 步把「首尾幀」這條路線改成 MiniMax H3，"
+                "做得到首尾幀的是 **Wan 2.2 I2V 14B**（fp8、Q8、Q4）和 **MiniMax H3**。"
+                "在第 0 步把「首尾幀」這條路線改成其中一個，"
                 "或把這些鏡頭改成「圖生影片」。"
                 "生成的時候會直接擋下來，不會偷偷只拿第一張去生一段普通的圖生影片。",
                 shots=flf, kind="INTEGRITY"))

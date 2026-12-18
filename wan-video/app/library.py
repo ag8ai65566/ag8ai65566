@@ -126,8 +126,11 @@ class Library:
                 # Interrupted by a restart before ComfyUI ever had it.
                 record.status = "error"
                 record.message = "app 重啟，這個工作沒跑完"
+            # `add` appends a line rather than rewriting the file, so an id
+            # can appear twice if a full save was cut short: the later wins.
+            if record.id not in self.records:
+                self.order.append(record.id)
             self.records[record.id] = record
-            self.order.append(record.id)
         self._trim()
 
     def save(self) -> None:
@@ -214,10 +217,35 @@ class Library:
     # -- records -------------------------------------------------------------
 
     def add(self, record: Record) -> Record:
+        """Put a new job on the list and write it down.
+
+        One line appended, not the whole history rewritten. At 2000 records a
+        full save is a couple of megabytes; an experiment queues 400 jobs in a
+        row, and rewriting the file for each one held the whole app (the page,
+        progress, every request) for seconds at a time. A trim that took old
+        records off still rewrites, so they do not come back on the next load.
+        """
         self.records[record.id] = record
         self.order.append(record.id)
+        before = len(self.order)
         self._trim()
-        self.save()
+        if len(self.order) != before or not self.index.is_file():
+            self.save()
+            return record
+        try:
+            line = json.dumps(asdict(record), ensure_ascii=False) + "\n"
+            with self.index.open("rb") as fh:
+                # A file edited by hand may not end in a newline; the new line
+                # must not be glued onto the last record.
+                fh.seek(0, 2)
+                if fh.tell():
+                    fh.seek(-1, 2)
+                    if fh.read(1) != b"\n":
+                        line = "\n" + line
+            with self.index.open("a", encoding="utf-8") as fh:
+                fh.write(line)
+        except OSError:
+            self.save()
         return record
 
     def get(self, job_id: str) -> Record | None:

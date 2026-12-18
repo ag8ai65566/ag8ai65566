@@ -264,7 +264,9 @@ MODELS: list[ModelDef] = [
     ModelDef(
         id="wan22-14b-fp8",
         label="Wan 2.2 I2V 14B — fp8（畫質最好）",
-        methods=("i2v",),
+        # First and last frame through WanFirstLastFrameToVideo: the same I2V
+        # weights, a different conditioning node (claim wan22.flf_uses_i2v_weights).
+        methods=("i2v", "flf"),
         family="wan22_14b",
         vram_gb=24,
         files=[
@@ -288,7 +290,9 @@ MODELS: list[ModelDef] = [
     ModelDef(
         id="wan22-14b-q8",
         label="Wan 2.2 I2V 14B — GGUF Q8（接近 fp8）",
-        methods=("i2v",),
+        # First and last frame through WanFirstLastFrameToVideo: the same I2V
+        # weights, a different conditioning node (claim wan22.flf_uses_i2v_weights).
+        methods=("i2v", "flf"),
         family="wan22_14b",
         vram_gb=16,
         files=[*_gguf("Q8_0", 15406608896), WAN_TE, WAN21_VAE],
@@ -307,7 +311,9 @@ MODELS: list[ModelDef] = [
     ModelDef(
         id="wan22-14b-q4",
         label="Wan 2.2 I2V 14B — GGUF Q4_K_M（省顯存）",
-        methods=("i2v",),
+        # First and last frame through WanFirstLastFrameToVideo: the same I2V
+        # weights, a different conditioning node (claim wan22.flf_uses_i2v_weights).
+        methods=("i2v", "flf"),
         family="wan22_14b",
         vram_gb=12,
         files=[*_gguf("Q4_K_M", 9651728896), WAN_TE, WAN21_VAE],

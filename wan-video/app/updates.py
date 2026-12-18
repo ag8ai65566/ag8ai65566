@@ -147,6 +147,33 @@ def pull(repo: Path) -> dict:
     return out
 
 
+def install_requirements(python: Path | None, repo: Path, timeout: int = 900) -> tuple[bool, str]:
+    """`pip install -r requirements.txt` after a pull that moved ComfyUI.
+
+    The button in Settings only pulled. A ComfyUI that started needing a new
+    package (or a newer frontend) then failed to come back up after a restart,
+    while update-windows.ps1 had always run this same pip step. Packages that
+    are already there - torch above all - are left exactly as they are: no
+    version is named, so pip has nothing to change.
+    """
+    requirements = repo / "requirements.txt"
+    if python is None or not requirements.is_file():
+        return True, ""
+    try:
+        done = subprocess.run(
+            [str(python), "-m", "pip", "install", "-r", str(requirements),
+             "--quiet", "--disable-pip-version-check"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=timeout, cwd=str(repo),
+        )
+    except subprocess.TimeoutExpired:
+        return False, "裝套件超過 15 分鐘還沒好，先停下來了。"
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, str(exc)
+    tail = "\n".join((done.stderr or done.stdout or "").strip().splitlines()[-3:])
+    return done.returncode == 0, tail
+
+
 def app_updates(app_repo: Path, comfy_repo: Path) -> dict:
     key = f"git:{app_repo}:{comfy_repo}"
     if hit := _cached(key):

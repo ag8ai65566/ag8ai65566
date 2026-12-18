@@ -16,7 +16,8 @@ from pathlib import Path
 NEEDED = [
     "UNETLoader", "UnetLoaderGGUF", "CLIPLoader", "DualCLIPLoader", "VAELoader",
     "LoraLoaderModelOnly", "ModelSamplingSD3", "CLIPTextEncode", "LoadImage",
-    "WanImageToVideo", "Wan22ImageToVideoLatent", "HunyuanVideo15ImageToVideo",
+    "WanImageToVideo", "WanFirstLastFrameToVideo", "Wan22ImageToVideoLatent",
+    "HunyuanVideo15ImageToVideo",
     "MiniMaxH3ImageToVideo", "VAEDecodeAudio",
     "CLIPVisionLoader", "CLIPVisionEncode", "KSampler", "KSamplerAdvanced",
     "VAEDecode", "CreateVideo", "SaveVideo", "SaveAnimatedWEBP",

@@ -203,8 +203,16 @@ def _pick(model: ModelDef, folders: tuple[str, ...]) -> list[str]:
 # -- per-family builders -----------------------------------------------------
 
 
-def _build_wan22_14b(g, model, p, *, image, prompt, negative, seed, width, height, nodes, prefix):
-    """Wan 2.2 I2V A14B: a mixture-of-experts pair sampled in two stages."""
+def _build_wan22_14b(g, model, p, *, image, prompt, negative, seed, width, height, nodes, prefix,
+                     end_image=None):
+    """Wan 2.2 I2V A14B: a mixture-of-experts pair sampled in two stages.
+
+    With `end_image` the same weights run first-and-last-frame: the video is
+    pinned at both ends and the model performs what happens in between - for
+    manga, the action from one panel to the next. Only the conditioning node
+    changes (WanFirstLastFrameToVideo, core ComfyUI, comfy_extras/nodes_wan.py,
+    read 2026-12-18; the official Wan 2.2 FLF2V workflow uses the I2V weights).
+    """
     weights = _pick(model, ("diffusion_models", "unet"))
     high = next((w for w in weights if "high" in w.lower()), weights[0])
     low = next((w for w in weights if "low" in w.lower()), weights[-1])
@@ -231,20 +239,22 @@ def _build_wan22_14b(g, model, p, *, image, prompt, negative, seed, width, heigh
     neg = g.add("CLIPTextEncode", {"clip": [clip, 0], "text": negative}, "Negative")
     img = g.add("LoadImage", {"image": image}, "Input image")
 
-    i2v = g.add(
-        "WanImageToVideo",
-        {
-            "positive": [pos, 0],
-            "negative": [neg, 0],
-            "vae": [vae, 0],
-            "start_image": [img, 0],
-            "width": width,
-            "height": height,
-            "length": p.length,
-            "batch_size": 1,
-        },
-        "Wan I2V latent",
-    )
+    conditioning = {
+        "positive": [pos, 0],
+        "negative": [neg, 0],
+        "vae": [vae, 0],
+        "start_image": [img, 0],
+        "width": width,
+        "height": height,
+        "length": p.length,
+        "batch_size": 1,
+    }
+    if end_image:
+        last = g.add("LoadImage", {"image": end_image}, "Last frame")
+        i2v = g.add("WanFirstLastFrameToVideo", {**conditioning, "end_image": [last, 0]},
+                    "Wan first+last frame latent")
+    else:
+        i2v = g.add("WanImageToVideo", conditioning, "Wan I2V latent")
 
     boundary = p.boundary if p.boundary is not None else max(1, p.steps // 2)
     common = {
@@ -538,6 +548,9 @@ def _build_minimax_h3(g, model, p, *, image, prompt, negative, seed, width, heig
             "表示安裝是壞的，不只是舊。")
 
 
+# Families whose builder takes `end_image` (first-and-last-frame).
+FLF_FAMILIES = ("wan22_14b", "minimax_h3")
+
 BUILDERS = {
     "wan22_14b": _build_wan22_14b,
     "wan22_5b": _build_wan22_5b,
@@ -572,14 +585,14 @@ def build(
         )
 
     g = GraphBuilder()
-    # Only the H3 builder takes a second picture; passing it to the others
-    # would be a silent no-op, which is worse than a clear refusal.
+    # Only some builders take a second picture; passing it to the others would
+    # be a silent no-op, which is worse than a clear refusal.
     extra = {}
     if end_image_name:
-        if model.family != "minimax_h3":
+        if model.family not in FLF_FAMILIES:
             raise UnsupportedModel(
                 f"這個 app 為 {model.label} 組的圖沒有「最後一張圖」這個輸入 —— "
-                "目前只有 MiniMax H3 接了首尾幀。")
+                "首尾幀請用 Wan 2.2 I2V 14B（fp8、Q8、Q4 都可以）或 MiniMax H3。")
         extra["end_image"] = end_image_name
     builder(
         g,

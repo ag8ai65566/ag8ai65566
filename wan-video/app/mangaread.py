@@ -175,26 +175,54 @@ class Context:
         if self.story:
             lines.append("Story so far (earlier pages): " + " ".join(self.story[-4:]))
         if self.characters:
-            known = "; ".join(f"{c['name']} ({c.get('look', '')})" for c in self.characters)
+            known = "; ".join(
+                f"{c['name']} ({c.get('look', '')}"
+                + (f"; colours: {c['colors']}" if c.get("colors") else "") + ")"
+                for c in self.characters)
             lines.append("Characters already introduced - when one of them appears, "
-                         f"use exactly the same name: {known}")
+                         f"use exactly the same name and the same colours: {known}")
         return "\n".join(lines)
 
 
-def prompt(panels: int, reading: str, context: Context | None = None) -> str:
+# What changes when the pages are to become an anime rather than moving panels.
+# The panels are redrawn in colour (anime.py), so each character needs one
+# colour design for the whole story; consecutive panels of one movement are
+# joined by a first-and-last-frame clip, so the model says which ones are; and
+# the motion is the whole action, not a breath and a blink on a still.
+ANIME_CHARACTER = (', "colors": "their colour design as English danbooru tags, for a colour '
+                   'anime: hair colour and style, eye colour, each piece of clothing with its '
+                   'colour - e.g. long hair, black hair, red eyes, white shirt, blue skirt"')
+ANIME_PANEL = (',\n   "flow": "true if the NEXT panel shows the same moment carrying straight on '
+               '(same characters, same place, the movement continues), else false"')
+ANIME_RULES = """
+- This becomes a colour anime. The page is black and white: choose a colour design for every character that suits them, and keep it identical on every page.
+- motion is the whole action the panel shows or implies, performed from start to finish in the clip, the way an anime cut animates it: she draws the sword and swings it down; he turns around and runs out of frame; they lean in and hug. Large, clear, physical movement - not a blink or a breath on a still picture.
+- motion never mentions lettering, speed lines or other drawn effects: those are not animated.
+- flow is true only when the next panel continues this very movement, with the same characters, from a similar angle. Most neighbouring panels are cuts: another character, another place, a close-up of a face, a reaction - all false. When unsure, false. The last panel of the page may flow into the first panel of the next page."""
+
+
+def prompt(panels: int, reading: str, context: Context | None = None,
+           anime: bool = False) -> str:
     """The instruction for one page. English, because the model follows it more
     precisely; the answer is asked for in Traditional Chinese, because that is
     what the user reads and edits."""
     order = ("right to left, top to bottom (Japanese manga)" if reading == "rtl"
              else "left to right, top to bottom")
     background = context.text() if context else ""
+    character_extra = ANIME_CHARACTER if anime else ""
+    panel_extra = ANIME_PANEL if anime else ""
+    motion_rule = ("" if anime else
+                   "\n- motion describes movement only - no mood words, no lettering, no speed "
+                   "lines or other drawn effects. Keep it small and physically plausible, "
+                   "continuing from the drawing.")
+    anime_rules = ANIME_RULES if anime else ""
     return f"""You are a storyboard artist turning one comic page into shots for an image-to-video model.
 This page is read {order}. Each panel has a red circle with a white number: that number is its reading order. There are {panels} panels, numbered 1 to {panels}.
 {background}
 
 For EVERY numbered panel write one shot. Answer with one JSON object and nothing else:
 {{"page": "one or two sentences: what happens on this page",
- "characters": [{{"name": "a short name, the same in every panel", "gender": "female|male|other", "look": "hair, clothes, build in one sentence", "minor": false}}],
+ "characters": [{{"name": "a short name, the same in every panel", "gender": "female|male|other", "look": "hair, clothes, build in one sentence", "minor": false{character_extra}}}],
  "panels": [{{"n": 1,
    "size": "one of: {' '.join(SIZES)}",
    "who": ["names of the characters visible in this panel"],
@@ -204,12 +232,11 @@ For EVERY numbered panel write one shot. Answer with one JSON object and nothing
    "dialogue": "the speech-bubble text in this panel, copied exactly in its original language; empty string if none",
    "dialogue_zh": "that dialogue translated into Traditional Chinese",
    "sfx": "sound-effect lettering, copied exactly; empty string if none",
-   "seconds": 3}}]}}
+   "seconds": 3{panel_extra}}}]}}
 
 Rules:
 - Write page, look, still, motion and dialogue_zh in Traditional Chinese as used in Taiwan (繁體中文、台灣用字). Never use Simplified Chinese characters.
-- 所有中文一律用繁體字（台灣用字），不可以出現簡體字。
-- motion describes movement only - no mood words, no lettering, no speed lines or other drawn effects. Keep it small and physically plausible, continuing from the drawing.
+- 所有中文一律用繁體字（台灣用字），不可以出現簡體字。{motion_rule}{anime_rules}
 - Describe only what is drawn. Do not invent names: if the page gives none, call them 角色A, 角色B and so on.
 - Use 空鏡 only for a panel with no person in it, and then leave "who" empty.
 - Set "minor": true for any character who looks like a child.
@@ -260,6 +287,7 @@ class PanelRead:
     dialogue_zh: str = ""
     sfx: str = ""
     seconds: float = DEFAULT_SECONDS
+    flow: bool = False          # the next panel carries this movement on (anime)
     missing: bool = False       # the model wrote nothing for this panel
 
     def public(self) -> dict:
@@ -316,6 +344,24 @@ def _names(value) -> list[str]:
     return out
 
 
+def _tags(value) -> str:
+    """Comma-separated prompt tags, whatever shape they came back in.
+
+    Only plain words survive: these are pasted into an image prompt, and a
+    model's answer is not trusted to be only tags.
+    """
+    if isinstance(value, list):
+        value = ", ".join(_text(v) for v in value)
+    out = []
+    for tag in _text(value).split(","):
+        tag = tag.strip().lower()
+        if re.search(r"[^\w\s\-']", tag):
+            continue            # prompt syntax - <lora:...>, (weights:1.2) - is not a colour
+        if tag and len(tag) <= 40 and tag not in out:
+            out.append(tag)
+    return ", ".join(out[:16])
+
+
 def _seconds(value) -> float:
     try:
         number = float(value)
@@ -345,6 +391,7 @@ def parse(text: str, panels: int) -> PageRead:
             "gender": gender if gender in shortdrama.GENDERS else "other",
             "look": _text(c.get("look")),
             "minor": c.get("minor") is True or _text(c.get("minor")).lower() == "true",
+            "colors": _tags(c.get("colors")),
         })
 
     by_number: dict[int, dict] = {}
@@ -374,6 +421,7 @@ def parse(text: str, panels: int) -> PageRead:
             dialogue_zh=_text(entry.get("dialogue_zh")),
             sfx=_text(entry.get("sfx")),
             seconds=_seconds(entry.get("seconds")),
+            flow=entry.get("flow") is True or _text(entry.get("flow")).lower() == "true",
         ))
     skipped = [p.n for p in out.panels if p.missing]
     if skipped:
@@ -402,10 +450,16 @@ def blocked(read: PageRead) -> list[str]:
     for c in read.characters:
         if c.get("minor"):
             reasons.append(f"模型判斷「{c['name']}」看起來是小孩")
-    words = [read.page, *(c.get("look", "") for c in read.characters)]
+    words = [read.page, *(c.get("look", "") for c in read.characters),
+             *(c.get("colors", "") for c in read.characters)]
     for p in read.panels:
         words += [p.still, p.motion]
-    blob = "\n".join(w for w in words if w)
+    return reasons + blocked_words("\n".join(w for w in words if w))
+
+
+def blocked_words(blob: str) -> list[str]:
+    """The words in something a model wrote that put a child in frame."""
+    reasons: list[str] = []
     lowered = blob.lower()
     for tag in sorted(posebook.BLOCKED_TAGS):
         if re.search(rf"(?<![a-z]){re.escape(tag)}(?![a-z])", lowered):
@@ -426,6 +480,8 @@ class Panel:
     read: PanelRead
     keyframe: str = ""           # library record id of the imported crop
     aspect: float = 1.0
+    guide: str = ""              # anime: the line-art file in the staging folder
+    tags: str = ""               # anime: what the tagger saw - pose, framing, place
 
 
 def build_cast(pages: list[PageRead]) -> tuple[list[shortdrama.Character], dict[str, str]]:
@@ -438,16 +494,18 @@ def build_cast(pages: list[PageRead]) -> tuple[list[shortdrama.Character], dict[
     cast: list[shortdrama.Character] = []
     keys: dict[str, str] = {}
 
-    def add(name: str, gender: str = "other", look: str = "") -> None:
+    def add(name: str, gender: str = "other", look: str = "", colors: str = "") -> None:
         if name in keys:
             return
         key = f"c{len(cast) + 1}"
         keys[name] = key
-        cast.append(shortdrama.Character(key=key, name=name, gender=gender, note=look))
+        cast.append(shortdrama.Character(key=key, name=name, gender=gender, note=look,
+                                         costume=colors))
 
     for page in pages:
         for c in page.characters:
-            add(c["name"], c.get("gender") or "other", c.get("look") or "")
+            add(c["name"], c.get("gender") or "other", c.get("look") or "",
+                c.get("colors") or "")
     for page in pages:
         for p in page.panels:
             for name in [*p.who, p.speaker]:
@@ -487,13 +545,37 @@ def to_shot(panel: Panel, keys: dict[str, str]) -> shortdrama.Shot:
         notes.append(f"狀聲字：{read.sfx}")
     if read.missing:
         notes.append("模型沒有寫這一格，要自己填「影片怎麼動」。")
+    if panel.guide and read.flow:
+        notes.append(FLOW_NOTE)
     return shortdrama.Shot(
         seconds=read.seconds, size=size, who=who, speaker=speaker,
         action=read.still, motion=read.motion, dialogue=dialogue,
-        method="i2v", note="　".join(notes),
+        method="flf" if panel.guide and read.flow else "i2v", note="　".join(notes),
         keyframe_jobs=[panel.keyframe] if panel.keyframe else [],
         active_keyframe=panel.keyframe,
+        extra=panel.tags, flow=bool(panel.guide and read.flow), guide=panel.guide,
     )
+
+
+FLOW_NOTE = "動作接到下一顆：影片會從這顆的畫面動到下一顆的畫面。"
+
+
+def settle_flows(shots: list[shortdrama.Shot]) -> int:
+    """Keep a flow only into a shot with exactly the same people; return how many.
+
+    A first-and-last-frame clip between two different pictures is not a
+    movement but a dissolve - on the 3080 a samurai's close-up "flowing" into
+    a two-person fight came out as a flash of light halfway through. And the
+    model calls flow far more often than panels really are one movement (a
+    samurai standing, then a ninja leaping: "flow"). Never off the end either.
+    """
+    for here, after in zip(shots, [*shots[1:], None]):
+        if here.flow and (after is None or not here.who or set(here.who) != set(after.who)):
+            here.flow = False
+            if here.method == "flf":
+                here.method = "i2v"
+            here.note = here.note.replace("　" + FLOW_NOTE, "")
+    return sum(1 for s in shots if s.flow)
 
 
 def delivery_for(panels: list[Panel]) -> shortdrama.DeliverySpec:
@@ -507,3 +589,34 @@ def delivery_for(panels: list[Panel]) -> shortdrama.DeliverySpec:
     if wide * 2 >= len(panels):
         return shortdrama.DeliverySpec(width=1920, height=1080, fps=24, fit="contain")
     return shortdrama.DeliverySpec(width=1080, height=1920, fps=24, fit="contain")
+
+
+# -- one picture: what should move -------------------------------------------------
+# The same local model, asked about a single picture for the 做一段影片 card.
+# Image-to-video models given "she moves" move a little; given "she spins round
+# and throws the ball, camera follows" they move. Writing that sentence is the
+# part people find hard, so the model drafts it and the person edits it.
+
+MOTION_SECONDS = "3-5"
+
+
+def motion_prompt(hint: str = "") -> str:
+    wish = (f"\nThe user wants roughly this - build on it, keep their idea: {hint.strip()[:300]}"
+            if hint and hint.strip() else "")
+    return f"""You are an anime and film director writing the movement for a {MOTION_SECONDS} second image-to-video clip that starts on exactly this picture.
+Write ONE motion instruction: who moves, which body parts, where to, how fast, from the start of the movement to its end; then one camera move from: {'、'.join(CAMERA)}.
+Make it a real action, large and clear enough to see - not only blinking, breathing or hair in the wind - but one that can start from this exact pose. Keep the same people, clothes and place.
+Never mention lettering, speed lines or other drawn effects, and nothing about mood, style or picture quality.
+Write it in Traditional Chinese as used in Taiwan (繁體中文、台灣用字), never Simplified Chinese, in one or two sentences.{wish}
+Answer with one JSON object and nothing else: {{"motion": "..."}}"""
+
+
+def parse_motion(text: str) -> str:
+    """The motion sentence out of the model's answer."""
+    try:
+        value = _text(_json_object(text).get("motion"))
+    except Unreadable:
+        # A raw line break inside the string is the usual way it is broken.
+        quoted = re.search(r'"motion"\s*:\s*"(.*?)"\s*}', text, re.S)
+        value = quoted.group(1) if quoted else re.sub(r"^```\w*|```$", "", text.strip()).strip()
+    return re.sub(r"\s+", " ", value)[:400]

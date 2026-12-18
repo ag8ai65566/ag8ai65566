@@ -26,7 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from aiohttp import web  # noqa: E402
 from fake_civitai import FakeCivitai  # noqa: E402
 from fake_comfy import FakeComfy  # noqa: E402
-from PIL import Image, ImageDraw  # noqa: E402
+from PIL import Image, ImageDraw, ImageFont  # noqa: E402
 
 failures: list[str] = []
 TMP = ROOT / "tests" / ".tmp"
@@ -868,6 +868,42 @@ def test_minimax_h3_graph() -> None:
         refused = str(exc)
     check("首尾幀" in refused,
           f"a model with no last-frame input refuses rather than silently ignoring it ({refused[:30]})")
+
+    # Wan 2.2 14B does first-and-last-frame with the I2V weights it already has:
+    # a different conditioning node, the same two experts, the same LoRAs.
+    import json as _json
+    schema = _json.loads((ROOT / "tests" / "schema_core.json").read_text(encoding="utf-8"))
+    for wan_id in ("wan22-14b-fp8", "wan22-14b-q8", "wan22-14b-q4"):
+        wan = registry.get(wan_id)
+        check("flf" in wan.methods, f"{wan_id} offers first-and-last-frame")
+    wan = registry.get("wan22-14b-q4")
+    wan_params = config.params_for(wan, lightning=True)
+    between = workflow.build(wan, wan_params, image_name="a.png", end_image_name="b.png",
+                             prompt="she turns and runs", seed=3, width=832, height=480,
+                             available_nodes={"CreateVideo", "SaveVideo"}, filename_prefix="t/flf")
+    classes = [n["class_type"] for n in between.values()]
+    check("WanFirstLastFrameToVideo" in classes and "WanImageToVideo" not in classes,
+          "a last frame switches Wan to WanFirstLastFrameToVideo")
+    cond = next(n for n in between.values() if n["class_type"] == "WanFirstLastFrameToVideo")
+    picture = {key: between[ref[0]]["inputs"]["image"] for key, ref in cond["inputs"].items()
+               if key in ("start_image", "end_image")}
+    check(picture == {"start_image": "a.png", "end_image": "b.png"},
+          f"…pinned at both ends, the right way round ({picture})")
+    samplers = [n for n in between.values() if n["class_type"] == "KSamplerAdvanced"]
+    check(len(samplers) == 2 and classes.count("UnetLoaderGGUF") == 2,
+          "…still the two experts, both GGUF")
+    check(sum(1 for n in between.values() if n["class_type"] == "LoraLoaderModelOnly") >= 2,
+          "…with the 4-step LoRAs on both")
+    known = set(schema)
+    unknown = sorted({c for c in classes if c not in known} - {"UnetLoaderGGUF"})
+    check(not unknown, f"every node is in the exported ComfyUI schema ({unknown})")
+    wanted = schema["WanFirstLastFrameToVideo"]["input"]
+    missing = [k for k in wanted["required"] if k not in cond["inputs"]]
+    extra = [k for k in cond["inputs"] if k not in {**wanted["required"], **wanted["optional"]}]
+    check(not missing and not extra, f"…and its inputs match the node's ({missing} {extra})")
+    import shortdrama
+    check(shortdrama.DEFAULT_ROUTE_MODEL["flf"] == "wan22-14b-q4",
+          "a new project's 首尾幀 route is Wan 2.2 Q4 - what a 10-12GB card runs")
 
 
 async def test_video_fallback() -> None:
@@ -10998,6 +11034,265 @@ async def test_errors_say_what_happened() -> None:
           "the page turns a reply that is not JSON into a sentence too")
 
 
+async def test_review_8_to_15() -> None:
+    """Items 8-15 of docs/review-2026-12-18.md, each the way it went wrong."""
+    import os
+    import shutil
+    import sys
+    from types import SimpleNamespace
+
+    import assemble
+    import comfy_client
+    import downloader
+    import library
+    import server
+    import updates
+    from fastapi import HTTPException
+    from PIL import Image
+
+    section("review 8-15: what was left over")
+
+    # -- 8. ComfyUI's copy of every output -----------------------------------
+    root = TMP / "comfy-copies"
+    shutil.rmtree(root, ignore_errors=True)
+    (root / "output" / "wan").mkdir(parents=True)
+    (root / "output" / "mine").mkdir(parents=True)
+    (root / "input" / "wan-drop").mkdir(parents=True)
+    real_root = server._comfy_root
+    server._comfy_root = lambda: root
+    added: list[str] = []
+    try:
+        mine = root / "output" / "wan" / "j1_00001_.mp4"
+        mine.write_bytes(b"v" * 40)
+        server._drop_comfy_copy(comfy_client.OutputFile("j1_00001_.mp4", "wan", "output"), 39)
+        check(mine.exists(), "a copy of a different size is left alone")
+        server._drop_comfy_copy(comfy_client.OutputFile("j1_00001_.mp4", "wan", "output"), 40)
+        check(not mine.exists(), "ComfyUI's copy goes once ours is saved")
+        theirs = root / "output" / "mine" / "x_00001_.png"
+        theirs.write_bytes(b"p" * 10)
+        server._drop_comfy_copy(comfy_client.OutputFile("x_00001_.png", "mine", "output"), 10)
+        check(theirs.exists(), "…but never from a folder this app does not write")
+        server._drop_comfy_copy(comfy_client.OutputFile("x_00001_.png", "wan/../mine", "output"), 10)
+        check(theirs.exists(), "…not even by way of ..")
+
+        # The startup sweep, for what piled up before.
+        def job(job_id, status, size):
+            record = library.Record(id=job_id, model_id="wan22-14b-q4", prompt="", status=status)
+            if status == "done":
+                record.outputs = [f"{job_id}.mp4"]
+                record.output = record.outputs[0]
+                (server.config.OUTPUT_DIR / record.output).write_bytes(b"o" * size)
+            server.lib.records[job_id] = record
+            server.lib.order.append(job_id)
+            added.append(job_id)
+            copy = root / "output" / "wan" / f"{job_id}_00001_.mp4"
+            copy.write_bytes(b"o" * size)
+            return copy
+
+        saved = job("sweepdone1", "done", 50)
+        waiting = job("sweepwait1", "detached", 60)
+        old_orphan = root / "output" / "wan" / "gonejob_00001_.mp4"
+        old_orphan.write_bytes(b"g" * 70)
+        os.utime(old_orphan, (time.time() - 3 * 86400,) * 2)
+        new_orphan = root / "output" / "wan" / "brandnew_00001_.mp4"
+        new_orphan.write_bytes(b"n" * 80)
+        old_upload = root / "input" / "wan-drop" / "old.png"
+        old_upload.write_bytes(b"u")
+        os.utime(old_upload, (time.time() - 3 * 86400,) * 2)
+        new_upload = root / "input" / "wan-drop" / "new.png"
+        new_upload.write_bytes(b"u")
+        freed = server.sweep_comfy_copies()
+        check(not saved.exists() and not old_orphan.exists() and not old_upload.exists(),
+              f"the sweep clears saved results, deleted jobs and old uploads ({freed['files']} files)")
+        check(waiting.exists(), "…keeps a result not yet collected - it is the only copy")
+        check(new_orphan.exists() and new_upload.exists(),
+              "…and anything young enough to belong to a job still in flight")
+        check(theirs.exists(), "…and never reaches outside this app's folders")
+    finally:
+        server._comfy_root = real_root
+        for job_id in added:
+            server.lib.records.pop(job_id, None)
+            if job_id in server.lib.order:
+                server.lib.order.remove(job_id)
+
+    # -- 15. pictures and storyboards keep ComfyUI's id ----------------------
+    source = Path(server.__file__).read_text(encoding="utf-8")
+    for name in ("run_image_job", "run_comic_job"):
+        body = source.split(f"async def {name}(")[1].split("\nasync def ")[0]
+        check("on_queued=_remember(record)" in body,
+              f"{name} writes ComfyUI's id down the moment it is queued")
+    check("await _collect_into(record, files)" in source.split("async def _reattach_one(")[1],
+          "a reattached picture or page is finished the way its own run would")
+    record = library.Record(id="pic1", model_id="x", prompt="", kind="image", status="detached",
+                            prompt_id="p")
+    finished = []
+    real = server._finish_image, server._finish_comic, server._store_outputs
+
+    async def fake(kind):
+        async def run(rec, files, *rest):
+            finished.append((kind, rec.id))
+        return run
+
+    server._finish_image = await fake("image")
+    server._finish_comic = await fake("comic")
+    server._store_outputs = await fake("video")
+    try:
+        await server._collect_into(record, [])
+        record.kind = "comic"
+        await server._collect_into(record, [])
+        record.kind = "video"
+        await server._collect_into(record, [])
+    finally:
+        server._finish_image, server._finish_comic, server._store_outputs = real
+    check([k for k, _ in finished] == ["image", "comic", "video"],
+          f"each kind is collected by its own finisher ({finished})")
+    check('getattr(record, "_note", "")' in source.split("async def worker(")[1].split("\nasync def ")[0],
+          "a storyboard's warning survives the job being marked done")
+
+    # -- 9. updating ComfyUI installs what it now needs ----------------------
+    check(updates.install_requirements(None, root) == (True, ""),
+          "no ComfyUI python here: nothing to install, nothing to fail")
+    req = TMP / "req-repo"
+    req.mkdir(exist_ok=True)
+    (req / "requirements.txt").write_text("pip\n", encoding="utf-8")
+    ok, said = updates.install_requirements(Path(sys.executable), req)
+    check(ok, f"pip runs against ComfyUI's requirements ({said[-60:]})")
+    body = source.split("async def pull_comfy(")[1].split("\n@app.")[0]
+    check("updates.install_requirements" in body and "先關掉 ComfyUI" in body,
+          "the Settings button runs it after a pull, and says what to do if it fails")
+
+    # -- 10. a busy server is waited for, not given up on --------------------
+    hits = {"busy": 0}
+
+    async def busy(request):
+        hits["busy"] += 1
+        if hits["busy"] == 1:
+            return web.Response(status=503, headers={"Retry-After": "0"})
+        return web.Response(body=b"z" * 256)
+
+    async def gone(request):
+        return web.Response(status=404)
+
+    app = web.Application()
+    app.router.add_get("/busy.bin", busy)
+    app.router.add_get("/gone.bin", gone)
+    runner, url = await start(app)
+    dl_root = TMP / "dl-busy"
+    shutil.rmtree(dl_root, ignore_errors=True)
+    try:
+        manager = downloader.Manager(dl_root)
+        first = manager.enqueue_files(key="busy", label="busy", files=[downloader.RemoteFile(
+            url=f"{url}/busy.bin", folder="loras", name="busy.bin", size=256)])
+        for _ in range(300):
+            if first.status in ("done", "error", "cancelled"):
+                break
+            await asyncio.sleep(0.02)
+        check(first.status == "done" and hits["busy"] == 2,
+              f"a 503 is retried and the download finishes ({first.status}, {hits['busy']} asks)")
+        second = manager.enqueue_files(key="gone", label="gone", files=[downloader.RemoteFile(
+            url=f"{url}/gone.bin", folder="loras", name="gone.bin", size=10)])
+        for _ in range(300):
+            if second.status in ("done", "error", "cancelled"):
+                break
+            await asyncio.sleep(0.02)
+        check(second.status == "error" and "找不到 gone.bin" in second.message,
+              f"a 404 is not retried, and says what it means ({second.message[:30]})")
+        worker = manager.stop()
+        if worker is not None:
+            worker.cancel()
+    finally:
+        await runner.cleanup()
+
+    # -- 11. the CivitAI key goes to CivitAI only ----------------------------
+    key = (("Authorization", "Bearer secret"), ("User-Agent", "x"))
+    for target, allowed in (("https://civitai.com/api/download/models/1", True),
+                            ("https://cdn.civitai.com/a.safetensors", True),
+                            ("https://civitai.com.evil.example/a", False),
+                            ("http://civitai.com/api/download/models/1", False),
+                            ("https://example.com/a.safetensors", False)):
+        sent = downloader.headers_for(downloader.RemoteFile(url=target, folder="loras",
+                                                            name="a", headers=key))
+        check(("Authorization" in sent) == allowed and sent.get("User-Agent") == "x",
+              f"key {'sent' if allowed else 'kept back'}: {target}")
+
+    # -- 12. phone photos the right way up -----------------------------------
+    lying = Image.new("RGB", (40, 20), (200, 10, 10))
+    exif = lying.getexif()
+    exif[0x0112] = 6            # "rotate 90° clockwise to view"
+    buf = io.BytesIO()
+    lying.save(buf, "JPEG", exif=exif.tobytes())
+    stood = Image.open(io.BytesIO(server.upright(buf.getvalue())))
+    check(stood.size == (20, 40), f"a portrait phone photo comes out portrait ({stood.size})")
+    plain = sample_png((64, 32))
+    check(server.upright(plain) == plain, "a picture with no rotation note is untouched, byte for byte")
+    check(server.upright(b"not a picture") == b"not a picture", "…and junk is left for the caller to refuse")
+    check(source.count("data = upright(data)") >= 5 and "end_data = upright(end_data)" in source,
+          "every upload path turns the picture upright")
+
+    # -- 13. adding a job does not rewrite the history ------------------------
+    hist = TMP / "append-lib"
+    shutil.rmtree(hist, ignore_errors=True)
+    hist.mkdir()
+    books = library.Library(hist)
+    books.add(library.Record(id="a1", model_id="m", prompt=""))
+    rewrites = []
+    real_save = books.save
+    books.save = lambda: (rewrites.append(1), real_save())
+    for i in range(2, 6):
+        books.add(library.Record(id=f"a{i}", model_id="m", prompt=""))
+    check(not rewrites, "four more jobs: not one full rewrite of the history")
+    lines = [l for l in books.index.read_text(encoding="utf-8").splitlines() if l.strip()]
+    check(len(lines) == 5, f"…one line each ({len(lines)})")
+    with books.index.open("a", encoding="utf-8") as fh:
+        fh.write(lines[0])          # a hand-edited file, no newline at the end
+    books.add(library.Record(id="a6", model_id="m", prompt="later"))
+    again = library.Library(hist)
+    again.load()
+    check(again.order == [f"a{i}" for i in range(1, 7)] and again.get("a6").prompt == "later",
+          f"loads back in order, a repeated id once, nothing glued together ({again.order})")
+
+    # -- 14. a join that fails unexpectedly does not stay "running" ----------
+    project = SimpleNamespace(
+        id="p14", title="測試", delivery=SimpleNamespace(width=1080, height=1920, fps=24, fit="contain"))
+    patched = {
+        (server, "_drama_or_404"): lambda pid: project,
+        (server, "_drama_jobs"): lambda p: {},
+        (server, "_assemble_segments"): lambda p, jobs: ([SimpleNamespace(shot_no=1, path=Path("a.mp4"))], []),
+        (server, "_measure"): lambda *a: None,
+        (assemble, "find_ffmpeg"): lambda *a: "ffmpeg",
+        (assemble, "find_ffprobe"): lambda *a: "",
+        (assemble, "off_ratio"): lambda *a: [],
+        (assemble, "version"): lambda *a: "",
+    }
+
+    def boom(*a, **k):
+        raise RuntimeError("ffmpeg vanished")
+
+    patched[(assemble, "build")] = boom
+    saved_attrs = {key: getattr(*key) for key in patched}
+    for (owner, name), value in patched.items():
+        setattr(owner, name, value)
+    before = set(server.lib.records)
+    try:
+        try:
+            await server.assemble_episode("p14", {})
+            status = 200
+        except HTTPException as exc:
+            status, detail = exc.status_code, exc.detail
+        new = [server.lib.records[i] for i in set(server.lib.records) - before]
+        check(status == 500 and "ffmpeg vanished" in detail,
+              f"an unexpected failure is answered, in words ({status})")
+        check(len(new) == 1 and new[0].status == "error" and "接成一支影片" in new[0].message,
+              f"…and the record says failed, not running ({[r.status for r in new]})")
+    finally:
+        for (owner, name), value in saved_attrs.items():
+            setattr(owner, name, value)
+        for job_id in set(server.lib.records) - before:
+            server.lib.records.pop(job_id, None)
+            if job_id in server.lib.order:
+                server.lib.order.remove(job_id)
+
+
 async def test_manga_read() -> None:
     """漫畫轉分鏡: comic pages in, a drama project with one shot per panel out.
 
@@ -11320,6 +11615,407 @@ async def test_manga_read() -> None:
         if made_weights:
             weights.unlink(missing_ok=True)
         await runner.cleanup()
+
+
+async def test_manga_anime() -> None:
+    """漫畫 → 動畫: balloons out, widescreen line art, one colour design per
+    character, and panels of one movement joined by first-and-last-frame clips.
+
+    The pictures are drawn here (a face, a balloon with lettering, screentone);
+    the model's answer is scripted. The redraw and the videos themselves need
+    the GPU and are not run here - see the live test.
+    """
+    import types as pytypes
+
+    import anime
+    import config
+    import controlnets
+    import mangaread
+    import server
+    import shortdrama
+    import tags
+    from comfy_client import ComfyClient
+    from fastapi import HTTPException
+
+    section("manga → anime frames")
+    font = None
+    for candidate in ("C:/Windows/Fonts/msjh.ttc", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"):
+        try:
+            font = ImageFont.truetype(candidate, 30)
+            break
+        except OSError:
+            continue
+    font = font or ImageFont.load_default()
+
+    def drawn(face: str = "small", vertical: bool = False, balloon: bool = True) -> Image.Image:
+        pic = Image.new("L", (600, 800), 255)
+        d = ImageDraw.Draw(pic)
+        for y in range(500, 800, 6):                     # screentone
+            for x in range(0, 600, 6):
+                d.ellipse((x, y, x + 2, y + 2), fill=0)
+        if face == "close":
+            d.ellipse((60, 150, 540, 700), outline=0, width=5)
+            d.ellipse((160, 330, 230, 400), fill=0)
+            d.ellipse((370, 330, 440, 400), fill=0)
+            d.line((150, 300, 240, 290), fill=0, width=6)
+            d.line((360, 290, 450, 300), fill=0, width=6)
+            d.arc((230, 520, 370, 600), 20, 160, fill=0, width=4)
+        else:
+            d.ellipse((150, 250, 350, 470), outline=0, width=4)
+            d.ellipse((200, 320, 220, 345), fill=0)
+            d.ellipse((280, 320, 300, 345), fill=0)
+            d.line((195, 305, 225, 300), fill=0, width=3)
+            d.line((275, 300, 305, 305), fill=0, width=3)
+            d.arc((210, 380, 290, 430), 20, 160, fill=0, width=3)
+        if balloon:
+            d.ellipse((330, 40, 570, 230), outline=0, width=4, fill=255)
+            if vertical:
+                for col, text in ((470, "ABC"), (430, "DEF")):
+                    for i, ch in enumerate(text):
+                        d.text((col, 70 + i * 34), ch, fill=0, font=font)
+            else:
+                d.text((375, 90), "WHAT ARE", fill=0, font=font)
+                d.text((380, 140), "YOU DOING", fill=0, font=font)
+        return pic
+
+    check(anime.available(), "scipy is there to find balloons with")
+    found = anime.find_lettering(drawn())
+    check(found.found == 1 and found.boxes[0][0] >= 320 and found.boxes[0][1] < 60,
+          f"the speech balloon is found, and only it - not the face ({found.boxes})")
+    close = anime.find_lettering(drawn(face="close"))
+    check(close.found == 1, f"a close-up face with big eyes is not taken for a balloon ({close.boxes})")
+    columns = anime.find_lettering(drawn(vertical=True))
+    check(columns.found == 1, f"vertical lettering, as in Japanese manga, is found too ({columns.boxes})")
+    plain = anime.find_lettering(drawn(balloon=False))
+    check(plain.found == 0, f"a panel with no balloon has nothing taken out ({plain.boxes})")
+    erased = anime.erase(drawn(), found)
+    x0, y0, x1, y1 = found.boxes[0]
+    inside = erased.crop((x0 + 40, y0 + 40, x1 - 40, y1 - 40))
+    check(min(inside.getdata()) == 255, "the balloon and its lettering are painted out in paper white")
+    check(erased.getpixel((210, 330)) == 0, "…and the drawing around it is left alone")
+
+    guide, letters = anime.guide(drawn())
+    check(guide.size == (anime.WIDTH, anime.HEIGHT) and letters.found == 1,
+          f"the guide is a {anime.WIDTH}x{anime.HEIGHT} widescreen frame ({guide.size})")
+    grey = guide.convert("L")
+    lit = sum(1 for v in grey.getdata() if v > 128) / (guide.width * guide.height)
+    check(0.002 < lit < 0.15, f"white lines on black: the line-art mode's form ({lit:.3f} lit)")
+    check(grey.getpixel((40, anime.HEIGHT // 2)) == 0 and grey.getpixel((anime.WIDTH - 40, 40)) == 0,
+          "the sides a tall panel does not cover are left empty for the redraw to fill")
+    scale_band = grey.crop((0, anime.HEIGHT - 120, anime.WIDTH, anime.HEIGHT - 10))
+    tone = sum(1 for v in scale_band.getdata() if v > 128) / (scale_band.width * scale_band.height)
+    check(tone < 0.05, f"screentone softens into shading instead of a field of dots ({tone:.3f})")
+    tall = anime.frame(Image.new("L", (400, 1200), 0))
+    columns = sum(1 for x in range(tall.width) if tall.getpixel((x, anime.HEIGHT // 2)) == 0)
+    lost = 1 - anime.HEIGHT / (columns * 3)
+    check(0.05 < lost <= anime.MAX_CROP + 0.01,
+          f"a tall panel is enlarged past fitting, losing at most {anime.MAX_CROP:.0%} of itself ({lost:.2f})")
+    check(anime.keep_tags(["monochrome", "greyscale", "speech_bubble", "sword", "Comic", "sword"])
+          == ["sword"], "black-and-white and lettering tags are not passed to the colour redraw")
+    built = anime.prompt("", ["1girl", "long hair, red hair"], ["sword", "monochrome"])
+    check(built.startswith(anime.STYLE) and "red hair" in built and "monochrome" not in built,
+          f"the frame's prompt: anime style, the colour design, what was drawn ({built[:60]})")
+
+    # -- the reading, in anime mode
+    plain_prompt = mangaread.prompt(3, "rtl")
+    anime_prompt = mangaread.prompt(3, "rtl", anime=True)
+    check('"colors"' in anime_prompt and '"flow"' in anime_prompt and "start to finish" in anime_prompt,
+          "the anime reading asks for colour designs, which panels flow on, and the whole action")
+    check('"flow"' not in plain_prompt and "Keep it small" in plain_prompt,
+          "the moving-panels reading is unchanged")
+    answer = json.dumps({"page": "兩人對決。", "characters": [
+        {"name": "武士", "gender": "male", "look": "黑衣長刀", "minor": False,
+         "colors": "short hair, black hair, brown eyes, <lora:evil:1>, black kimono"},
+        {"name": "女忍者", "gender": "female", "look": "戴面罩", "minor": False,
+         "colors": ["long hair", "purple hair", "red eyes"]}],
+        "panels": [
+            {"n": 1, "size": "全身", "who": ["武士"], "still": "拔刀", "motion": "他拔刀衝向前",
+             "seconds": 4, "flow": True},
+            {"n": 2, "size": "近景", "who": ["武士"], "still": "揮刀", "motion": "刀砍下", "flow": "false"},
+            {"n": 3, "size": "近景", "who": ["女忍者"], "still": "閃開", "motion": "她向後跳開",
+             "flow": True}]}, ensure_ascii=False)
+    read = mangaread.parse(answer, 3)
+    check([p.flow for p in read.panels] == [True, False, True], "which panels flow on is read")
+    check(read.characters[0]["colors"] == "short hair, black hair, brown eyes, black kimono"
+          and read.characters[1]["colors"] == "long hair, purple hair, red eyes",
+          f"colour designs are kept as plain tags, nothing else ({read.characters[0]['colors']})")
+    colored = mangaread.parse(json.dumps({"characters": [
+        {"name": "A", "minor": False, "colors": "loli, pink hair"}], "panels": [{"n": 1}]}), 1)
+    check(any("loli" in r for r in mangaread.blocked(colored)),
+          "the age line reads the colour designs too")
+    cast, keys = mangaread.build_cast([read])
+    check(cast[0].costume.startswith("short hair, black hair") and cast[1].costume.endswith("red eyes"),
+          "each character's colour design is their locked wardrobe for the whole episode")
+    panels = [mangaread.Panel(1, p, guide=f"anime-x-{p.n:03d}.png", tags="sword, outdoors")
+              for p in read.panels]
+    shots = [mangaread.to_shot(p, keys) for p in panels]
+    check(shots[0].method == "flf" and shots[0].flow and shots[1].method == "i2v" and not shots[1].flow,
+          "a panel that flows on becomes a first-and-last-frame shot; a cut stays image-to-video")
+    check(shots[0].guide == "anime-x-001.png" and not shots[0].keyframe_jobs and shots[0].extra == "sword, outdoors",
+          "an anime shot keeps its line art and the tagger's tags, and no keyframe yet")
+    project = shortdrama.Project(id="anime-check", cast=cast, shots=shots,
+                                 routes=shortdrama.default_routes())
+    shortdrama.normalise(project)
+    findings = shortdrama.check_integrity(project)
+    check(not any(f.id == "shot-no-endframe" and 1 in (f.shots or []) for f in findings),
+          "a shot that flows on needs no end frame of its own")
+    check(any(f.id == "shot-no-endframe" and 3 in (f.shots or []) for f in findings),
+          "…but the last shot has nothing to flow into, and is told so")
+    settled = [mangaread.to_shot(mangaread.Panel(1, mangaread.PanelRead(n=i, who=who, flow=True),
+                                                 guide="g.png"), {"A": "c1", "B": "c2"})
+               for i, who in enumerate((["A"], ["A"], ["B"], ["A", "B"]), 1)]
+    kept_flows = mangaread.settle_flows(settled)
+    check([s.flow for s in settled] == [True, False, False, False] and kept_flows == 1
+          and [s.method for s in settled] == ["flf", "i2v", "i2v", "i2v"],
+          "a flow is kept only into a shot with the same people - a different cast is a dissolve")
+    check(mangaread.FLOW_NOTE in settled[0].note and mangaread.FLOW_NOTE not in settled[1].note,
+          "…and the note stops promising a flow that was dropped")
+    kept = shortdrama.Shot(id="s1", guide="g.png", flow=True).carry_over(None)
+    edited = shortdrama.Shot(id="s1").carry_over(shortdrama.Shot(id="s1", guide="g.png", flow=True))
+    check(edited.guide == "g.png" and kept.guide == "g.png",
+          "the line art survives an edit of the shot table, like the jobs do")
+
+    # -- end to end through the server
+    fake = FakeComfy()
+    runner, url = await start(fake.app())
+    reader = mangaread.READERS[0]
+    saved = (server.client, tags.installed, tags.describe, server._anime_models,
+             server.installed_controlnets, server._queue_keyframe, server._queue_video)
+    weights = config.MODELS_DIR / reader.file.folder / reader.file.name
+    made_weights = not weights.exists()
+    before_records = set(server.lib.records)
+    server.DRAMAS.load()
+    before_projects = set(server.DRAMAS.items)
+    before_staged = set(config.STAGING_DIR.glob("anime-*")) if config.STAGING_DIR.is_dir() else set()
+    server.MANGA_READS.clear()
+    union = next(c for c in controlnets.CONTROLNETS if c.union and c.family == "sdxl")
+
+    def upload(name: str, img: Image.Image):
+        buf = io.BytesIO()
+        img.save(buf, "PNG")
+        data = buf.getvalue()
+
+        async def read_bytes():
+            return data
+        return pytypes.SimpleNamespace(read=read_bytes, filename=name)
+
+    async def finished(state: dict) -> dict:
+        for _ in range(400):
+            current = server.MANGA_READS[state["id"]]
+            if current["status"] != "running":
+                return current
+            await asyncio.sleep(0.05)
+        return server.MANGA_READS[state["id"]]
+
+    page = Image.new("RGB", (1300, 900), "white")
+    for left, art in ((40, drawn()), (660, drawn(face="close"))):
+        page.paste(art.convert("RGB"), (left, 50))
+        ImageDraw.Draw(page).rectangle((left, 50, left + 600, 850), outline="black", width=4)
+    try:
+        server.client = ComfyClient(url)
+        if made_weights:
+            sparse_file(weights, reader.file.size)
+        tags.installed = lambda _d: ["wd-vit-v3"]
+        tags.describe = lambda pic, base, *a, **k: tags.Guess(
+            general=[("1boy", 0.9), ("monochrome", 0.9), ("greyscale", 0.9),
+                     ("speech_bubble", 0.8), ("black_hair", 0.7), ("katana", 0.8), ("outdoors", 0.6)])
+
+        server._anime_models = lambda: ("", "", ["動漫底模 NoobAI-XL 或 Illustrious"])
+        try:
+            await server.manga_read([upload("p1.png", page)], "ltr", "", "", "anime")
+            check(False, "anime without its models is refused")
+        except HTTPException as exc:
+            check("NoobAI" in str(exc.detail), f"anime without its models says which to download ({exc.detail})")
+        server._anime_models = lambda: ("noobai", "wan22-14b-fp8", [])
+
+        fake.text_reply = json.dumps({"page": "對決。", "characters": [
+            {"name": "武士", "gender": "male", "look": "黑衣", "minor": False,
+             "colors": "short hair, black hair, brown eyes, black kimono"}],
+            "panels": [
+                {"n": 1, "size": "全身", "who": ["武士"], "still": "拔刀", "motion": "他拔刀衝向前",
+                 "dialogue": "WHAT", "speaker": "武士", "flow": True},
+                {"n": 2, "size": "近景", "who": ["武士"], "still": "怒視", "motion": "他咬牙瞪向前方",
+                 "flow": True}]}, ensure_ascii=False)
+        graphs_before = len(fake.graphs)
+        started = json.loads((await server.manga_read(
+            [upload("p1.png", page)], "ltr", "對決", "", "anime")).body)
+        done = await finished(started)
+        check(done["status"] == "done" and done["panels"] == 2,
+              f"one two-panel page becomes two anime shots ({done['status']}: {done['message']})")
+        asked = [n for g in fake.graphs[graphs_before:] for n in g.values()
+                 if n["class_type"] == "TextGenerateV2"]
+        check(asked and '"colors"' in asked[0]["inputs"]["prompt"],
+              "the model is asked the anime questions")
+        project = server.DRAMAS.get(done.get("project_id", ""))
+        check(project is not None, "…in a new drama project")
+        if project is not None:
+            first, second = project.shots
+            check(first.guide and (config.STAGING_DIR / first.guide).is_file()
+                  and Image.open(config.STAGING_DIR / first.guide).size == (anime.WIDTH, anime.HEIGHT),
+                  "every shot's line art is on disk, widescreen")
+            check(not first.active_keyframe and not first.keyframe_jobs,
+                  "no keyframe yet: the panel is redrawn, not used as it is")
+            check(first.flow and first.method == "flf" and not second.flow and second.method == "i2v",
+                  "the first panel flows into the second; the last has nothing to flow into")
+            check(project.keyframes.model_id == "noobai"
+                  and (project.keyframes.width, project.keyframes.height) == (anime.WIDTH, anime.HEIGHT)
+                  and (project.delivery.width, project.delivery.height) == (1920, 1080),
+                  "keyframes on the anime model at 16:9; the episode delivered at 1920x1080")
+            check(project.route("i2v").model_id == project.route("flf").model_id == "wan22-14b-fp8",
+                  "one video model for the cuts and the flows, so they look alike")
+            check(project.cast[0].costume.startswith("short hair, black hair"),
+                  "the character's colour design is in the cast")
+            check("拿掉了" in project.note and "對話框" in project.note,
+                  f"the note says how many balloons were taken out ({project.note[:60]})")
+            check("katana" in first.extra and "monochrome" not in first.extra
+                  and "speech" not in first.extra and "black hair" not in first.extra,
+                  f"the panel keeps the tagger's scene tags, not its black-and-white ones ({first.extra})")
+
+            server.installed_controlnets = lambda family="": [union.name]
+            payload = server._keyframe_payload(project, first)
+            check(payload["controlnet"] == union.name and payload["control_image"] == first.guide
+                  and payload["controlnet_preprocess"] == "none"
+                  and payload["controlnet_union_type"] == "canny/lineart/anime_lineart/mlsd",
+                  "the redraw: ControlNet Union in line-art mode, guided by the panel")
+            check(payload["size"] == server.CUSTOM_SIZE and (payload["width"], payload["height"])
+                  == (anime.WIDTH, anime.HEIGHT), "…at the anime frame's size")
+            check("anime screencap" in payload["prompt"] and "black kimono" in payload["prompt"]
+                  and "1boy" in payload["prompt"] and "拔刀" not in payload["prompt"],
+                  f"…prompted with the style, count and colour design - not the Chinese ({payload['prompt'][:80]})")
+            check(payload["controlnet_end"] < 1.0 and payload["controlnet_strength"] >= 0.8,
+                  "strong guidance, let go before the end so faces are drawn, not traced")
+            check("monochrome" in payload["negative"] and "speech bubble" in payload["negative"],
+                  "…and told not to come out black and white, or with lettering")
+            server.installed_controlnets = lambda family="": []
+            try:
+                server._keyframe_payload(project, first)
+                check(False, "no ControlNet, no redraw")
+            except HTTPException as exc:
+                check("Union" in str(exc.detail), "no ControlNet: the redraw says which to download")
+            server.installed_controlnets = lambda family="": [union.name]
+
+            # One shot by hand goes through the same payload as the run.
+            sent: list[dict] = []
+
+            async def fake_keyframe(planned):
+                sent.append(planned)
+                record = server._library_still(Image.new("RGB", (anime.WIDTH, anime.HEIGHT), "red"),
+                                               "kf", {"import_stage": "keyframe"}, label="x")
+                return record.id
+            server._queue_keyframe = fake_keyframe
+            out = json.loads((await server.drama_shot_keyframe(
+                project.id, first.id, {"count": 2})).body)
+            check(len(out["queued"]) == 2 and sent and sent[0]["control_image"] == first.guide,
+                  "生關鍵幀 on one shot sends the same redraw as the whole run")
+            project = server.DRAMAS.get(project.id)
+            first, second = project.shots
+            check(first.keyframe_jobs == out["queued"], "…and the jobs are attached to the shot")
+            await server.drama_shot_keyframe(project.id, second.id, {"count": 1})
+            project = server.DRAMAS.get(project.id)
+            first, second = project.shots
+
+            # The flow: the video ends on the NEXT shot's keyframe.
+            try:
+                server._video_payload(project, server._drama_jobs(project), first)
+                check(False, "a flow with no keyframe accepted yet is refused")
+            except HTTPException as exc:
+                check("下一顆" in str(exc.detail) or "關鍵幀" in str(exc.detail),
+                      f"a flow before any keyframe is accepted is refused, saying why ({exc.detail})")
+            out = json.loads((await server.drama_accept_first(project.id, {"stage": "keyframe"})).body)
+            check(out["accepted"] == 2, f"還沒挑的都先用第一張 accepts one keyframe per shot ({out['accepted']})")
+            project = server.DRAMAS.get(project.id)
+            first, second = project.shots
+            check(first.active_keyframe == first.keyframe_jobs[0], "…the first finished one")
+            again = json.loads((await server.drama_accept_first(project.id, {"stage": "keyframe"})).body)
+            check(again["accepted"] == 0, "…and leaves shots already picked alone")
+            jobs = server._drama_jobs(project)
+            video = server._video_payload(project, jobs, first)
+            check(video["end_source"] == jobs[second.active_keyframe].output
+                  and video["source"] == jobs[first.active_keyframe].output,
+                  "a shot that flows on runs from its keyframe to the next shot's keyframe")
+            check(video["model"] == "wan22-14b-fp8", "…on the project's Wan route")
+            plain_video = server._video_payload(project, jobs, second)
+            check(not plain_video["end_source"], "a cut is plain image-to-video")
+
+            videos: list[dict] = []
+
+            async def fake_video(planned):
+                videos.append(planned)
+                return server._library_still(Image.new("RGB", (64, 36)), "v", {}, label="x").id
+            server._queue_video = fake_video
+            out = json.loads((await server.drama_shot_video(project.id, first.id, {"count": 1})).body)
+            check(len(out["queued"]) == 1 and videos and videos[0]["end_source"],
+                  "生影片 on one 首尾幀 shot works now, with both frames")
+
+        # AI 幫我寫動作: one picture, the same local model, the same two age lines.
+        section("one picture → a motion to animate")
+        check("繁體" in mangaread.motion_prompt() and "拔刀" in mangaread.motion_prompt("拔刀")
+              and "build on it" not in mangaread.motion_prompt(""),
+              "the instruction asks for Traditional Chinese, and carries the user's own idea when given")
+        check(mangaread.parse_motion('```json\n{"motion": "他 轉身\n跑走"}\n```') == "他 轉身 跑走"
+              and mangaread.parse_motion("他跳起來") == "他跳起來",
+              "the motion is read out of fenced JSON, or taken as it is")
+        fake.text_reply = '```json\n{"motion": "他拔刀向前衝，刀鋒劃過畫面，鏡頭向右橫移"}\n```'
+        frees = fake.frees
+        out = json.loads((await server.motion_suggest(upload("x.png", drawn().convert("RGB")), "拔刀")).body)
+        check(out["motion"] == "他拔刀向前衝，刀鋒劃過畫面，鏡頭向右橫移",
+              f"the model's motion comes back for the box ({out['motion']})")
+        last = [n for g in fake.graphs for n in g.values() if n["class_type"] == "TextGenerateV2"][-1]
+        check("拔刀" in last["inputs"]["prompt"] and last["inputs"]["max_length"] <= 1024,
+              "the user's own idea is in the instruction; the answer is kept short")
+        check(fake.frees > frees, "the reader is unloaded afterwards, so the video model has the card")
+        fake.text_reply = '{"motion": "小女孩跑過來"}'
+        try:
+            await server.motion_suggest(upload("x.png", drawn().convert("RGB")), "")
+            check(False, "a motion that puts a child in frame is refused")
+        except HTTPException as exc:
+            check("小女孩" in str(exc.detail), "a motion that puts a child in frame is refused")
+        tags.describe = lambda pic, base, *a, **k: tags.Guess(general=[("1girl", 0.9), ("child", 0.9)])
+        asked_before = len(fake.graphs)
+        try:
+            await server.motion_suggest(upload("x.png", drawn().convert("RGB")), "")
+            check(False, "a picture the tagger calls a child is refused")
+        except HTTPException as exc:
+            check("child" in str(exc.detail) and len(fake.graphs) == asked_before,
+                  "a picture the tagger calls a child is refused before the model sees it")
+    finally:
+        (server.client, tags.installed, tags.describe, server._anime_models,
+         server.installed_controlnets, server._queue_keyframe, server._queue_video) = saved
+        server.MANGA_READS.clear()
+        for job_id in set(server.lib.records) - before_records:
+            record = server.lib.records.pop(job_id)
+            for name in (record.output, record.thumb):
+                if name:
+                    for folder in (config.OUTPUT_DIR, server.lib.thumbs):
+                        (folder / name).unlink(missing_ok=True)
+        server.lib.save()
+        server.DRAMAS.load()
+        for project_id in set(server.DRAMAS.items) - before_projects:
+            server.DRAMAS.delete(project_id)
+        server.DRAMAS.save()
+        if config.STAGING_DIR.is_dir():
+            for path in set(config.STAGING_DIR.glob("anime-*")) - before_staged:
+                path.unlink(missing_ok=True)
+        if made_weights:
+            weights.unlink(missing_ok=True)
+        await runner.cleanup()
+
+    html = (ROOT / "app" / "static" / "index.html").read_text(encoding="utf-8")
+    check('name="mgstyle" value="anime"' in html and "form.append('style'" in html,
+          "the comic card offers 做成動畫, and sends the choice")
+    check("/keyframe`" in html and "/video`" in html and 'id="sdflow"' in html and 'id="sdtakefirst"' in html,
+          "the shot panel generates through the server, and a flow can be switched per shot")
+    check("flow: !!s.flow" in html, "saving the shot table keeps which shots flow on")
+    check('id="qksuggest"' in html and "/api/motion/suggest" in html,
+          "the 做一段影片 card has AI 幫我寫動作")
+
+    import comfy_client
+    missing = FileNotFoundError(2, "No such file or directory", "C:/x/.thumbs/a.jpg")
+    said = comfy_client.explain(missing, "http://127.0.0.1:8188")
+    check("a.jpg" in said and "ComfyUI" not in said,
+          f"a file this app could not write is not reported as ComfyUI missing ({said})")
+    check("ComfyUI" in comfy_client.explain(ConnectionRefusedError(10061, "refused")),
+          "…while a refused connection still is")
 
 
 async def test_reattach() -> None:
@@ -12187,6 +12883,10 @@ async def test_lora_download() -> None:
     root = TMP / "lora-models"
     (root / "loras").mkdir(parents=True, exist_ok=True)
     manager = downloader.Manager(root)
+    # The fake CivitAI is plain http on 127.0.0.1, which the key rule (only
+    # https civitai.com gets the key - tested in review 8-15) rightly refuses.
+    real_key_host = downloader.key_host
+    downloader.key_host = lambda target: target.startswith(url)
     try:
         os.environ["CIVITAI_API_KEY"] = "testkey"
         headers = tuple(civitai.download_headers().items())
@@ -12248,6 +12948,7 @@ async def test_lora_download() -> None:
         if worker:
             worker.cancel()
     finally:
+        downloader.key_host = real_key_host
         os.environ.pop("CIVITAI_API_KEY", None)
         await runner.cleanup()
 
@@ -12412,8 +13113,10 @@ async def main() -> int:
     test_progress_phases()
     await test_reattach()
     await test_manga_read()
+    await test_manga_anime()
     await test_nothing_is_lost()
     await test_errors_say_what_happened()
+    await test_review_8_to_15()
     await test_cloud()
     await test_reverse()
     await test_new_image_families()
