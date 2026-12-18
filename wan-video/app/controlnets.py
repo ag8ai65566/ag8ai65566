@@ -46,6 +46,10 @@ class ControlNet:
     # Which UNION_TYPES entry to set when this model is a union model.
     union_type: str
     best_for: str
+    # Which base models it fits. "sdxl" ones are real ControlNets, applied to
+    # the conditioning. "anima" ones are ControlNet-LLLite model patches,
+    # applied to the model itself (core ComfyUI's AnimaLLLiteApply).
+    family: str = "sdxl"
 
     @property
     def name(self) -> str:
@@ -105,6 +109,57 @@ CONTROLNETS: list[ControlNet] = [
             "其他全部重畫時用它。也吃你自己隨手畫的草圖。"
         ),
     ),
+    # Anima's ControlNet-LLLite (kohya-ss), as Comfy-Org repackaged them for
+    # core ComfyUI's ModelPatchLoader + AnimaLLLiteApply - the nodes and file
+    # names of the official templates image_anima_lllite_*.json. Sizes from the
+    # Hugging Face tree API, 2026-12-18. kohya's own card: only the v2 weights
+    # were trained for Anima-Base v1.0; lineart/depth/pose/scribble are from
+    # the Preview3 generation (the official depth template still uses depth-1).
+    ControlNet(
+        id="anima-any",
+        label="Anima ControlNet-LLLite 萬用 v2",
+        file=ModelFile("Comfy-Org/Anima-LLLite", "model_patches/anima-lllite-any-test-like-v2.safetensors",
+                       "model_patches", 16403008),
+        union=False, union_type="", family="anima",
+        best_for=("Anima 用。不知道選哪個就選這個：吃線稿、塗鴉、灰階圖，是唯一專為 Anima 正式版訓練的一支。"
+                  "前處理選「邊緣偵測」，會像官方範本一樣抽出線條再反白。"),
+    ),
+    ControlNet(
+        id="anima-lineart",
+        label="Anima ControlNet-LLLite 線稿",
+        file=ModelFile("Comfy-Org/Anima-LLLite", "model_patches/anima-lllite-lineart-1.safetensors",
+                       "model_patches", 7787888),
+        union=False, union_type="", family="anima",
+        best_for=("Anima 用。只吃線稿。舊預覽版時代訓練的，在正式版上可能比「萬用 v2」弱。"
+                  "這支沒有官方範本，前處理該選哪個沒核對過，兩種都試試看。"),
+    ),
+    ControlNet(
+        id="anima-depth",
+        label="Anima ControlNet-LLLite 深度",
+        file=ModelFile("Comfy-Org/Anima-LLLite", "model_patches/anima-lllite-depth-1.safetensors",
+                       "model_patches", 7864128),
+        union=False, union_type="", family="anima",
+        best_for=("Anima 用。要放深度圖（近白遠黑），前處理選「原圖直接用」。"
+                  "官方範本就是用這支（它用 Depth Anything 先把照片轉成深度圖）；舊預覽版時代訓練的。"),
+    ),
+    ControlNet(
+        id="anima-pose",
+        label="Anima ControlNet-LLLite 姿勢",
+        file=ModelFile("Comfy-Org/Anima-LLLite", "model_patches/anima-lllite-pose-1.safetensors",
+                       "model_patches", 23310040),
+        union=False, union_type="", family="anima",
+        best_for=("Anima 用。要放姿勢骨架圖（OpenPose 那種彩色骨架），前處理選「原圖直接用」。"
+                  "社群說它比較像「姿勢的提示」，不會死鎖。舊預覽版時代訓練的。"),
+    ),
+    ControlNet(
+        id="anima-scribble",
+        label="Anima ControlNet-LLLite 塗鴉",
+        file=ModelFile("Comfy-Org/Anima-LLLite", "model_patches/anima-lllite-scribble-1.safetensors",
+                       "model_patches", 7864128),
+        union=False, union_type="", family="anima",
+        best_for=("Anima 用。吃隨手畫的草圖。舊預覽版時代訓練的。"
+                  "這支沒有官方範本，前處理該選哪個沒核對過，兩種都試試看。"),
+    ),
 ]
 
 BY_ID = {c.id: c for c in CONTROLNETS}
@@ -124,6 +179,13 @@ def by_name(filename: str) -> ControlNet | None:
     it the hint and it falls back to guessing.
     """
     return BY_NAME.get(filename)
+
+
+def family_of(filename: str) -> str:
+    """Which base models a ControlNet file fits. A file we do not know is
+    one the user dropped into models/controlnet, which only SDXL reads."""
+    known = BY_NAME.get(filename)
+    return known.family if known else "sdxl"
 
 
 # How to turn the source picture into something the ControlNet understands.

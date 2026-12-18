@@ -39,16 +39,30 @@
 ### 圖片底模
 
 SDXL 系（NoobAI、Illustrious、Pony、Juggernaut、LUSTIFY、BigLust、CyberRealistic Pony、epiCRealism XL、SDXL 官方）之外，
-2026-11 新增兩個現在最常用的開放模型，**節點和參數照 ComfyUI 官方範本**（`Comfy-Org/workflow_templates`，2026-11-13 讀的）：
+2026-11 新增兩個現在最常用的開放模型，2026-12 再加 MOSS-Image 和 Kromoss，**節點和參數照 ComfyUI 官方範本**
+（`Comfy-Org/workflow_templates`，2026-11-13 和 2026-12-18 讀的）：
 
 | id | 模型 | 下載 | 特點 |
 | --- | --- | --- | --- |
 | `z-image-turbo` | Z-Image Turbo | 20.7GB | 官方範本裡**用量最高的文生圖**。寫實、通用，中英文提詞都行，8 步出圖。蒸餾過（CFG 1），所以負面提詞沒作用，頁面上會停用。Apache-2.0。10GB 卡很慢，建議雲端 |
-| `anima` | Anima | 5.6GB | 動漫，**10GB 顯卡跑得動**。30 步、CFG 4。**非商用授權** |
+| `anima` | Anima | 5.6GB | 動漫，**10GB 顯卡跑得動**。30 步、CFG 4。畫師寫 `@名字`（模型卡說不加 @ 效果很弱）。有自己的 ControlNet-LLLite（見下）。**非商用授權** |
+| `moss-image` | MOSS-Image | 13.0GB | 2026-12 CivitAI 上近 30 天**新 LoRA 最多**的底模（數到 587 個以上）。寫實和動漫都行，圖上的中英文字排得好。25 步、CFG 2.5。10GB 卡跑得動（文字編碼器會移到記憶體，算提詞那一下比較慢）。Apache-2.0 |
+| `kromoss` | Kromoss | 13.0GB（已有 MOSS-Image 只多 5.4GB） | MOSS-Image 的社群全量微調（Chroma 的作者），作者附 8 步加速 LoRA（用法寫在選了之後的說明裡）。Apache-2.0 |
 | `qwen-image-edit` | Qwen-Image 2.1 Edit | 17.3GB | **用一句話改圖**：「以圖生圖」放要改的圖，提詞寫「把衣服換成紅色洋裝」「背景換成夜晚」；參考圖區可再放第二張（例如要換上的衣服）。人和畫風保留。官方範本裡用量最高的一個。**只限研究／評估，不能商用**（Qwen Research License）。建議雲端 |
 
-這三個是新架構（擴散模型、文字編碼器、VAE 分開放），沒有 ControlNet、不能用漫畫模式 —— 選了會直接告訴你。
-它們的工作流都直接送進這個專案裡真的 ComfyUI 0.45.0，**通過 ComfyUI 自己的驗證**（不只是本 app 的檢查）；**沒有用 GPU 實際生成過**。
+這幾個是新架構（擴散模型、文字編碼器、VAE 分開放），不能用漫畫模式 —— 選了會直接告訴你。
+**ControlNet**：Anima 有自己的 ControlNet-LLLite（萬用 v2、線稿、深度、姿勢、塗鴉，每支 8～23MB，在「模型」分頁下載；
+只有「萬用 v2」是為 Anima 正式版訓練的，其他是舊預覽版時代的）。選了 Anima，「構圖參考」就只列這幾支；
+SDXL 系只列 SDXL 的；其他幾個沒有 ControlNet。這需要 **ComfyUI 0.49 以上**（`update.bat` 會順便更新 ComfyUI）。
+它們的工作流（包括 Anima＋ControlNet-LLLite）都直接送進這個專案裡真的 ComfyUI 0.49.2，**通過 ComfyUI 自己的驗證**
+（不只是本 app 的檢查）；**沒有用 GPU 實際生成過**。
+
+**成人內容**：這個 app 沒有內容過濾。Anima 訓練時有分級標籤（`safe`、`sensitive`、`nsfw`、`explicit`，寫在提詞最前面就能指定）；
+MOSS-Image 官方建議的負面提詞裡有 `nsfw`，這裡拿掉了，它和 Kromoss、Z-Image、Qwen-Image 的模型卡都沒有寫內容限制。
+未成年人物和拿真人的臉做性內容，不管哪個底模都不做（見下面「不做的事」）。
+
+Anima 2.9B（2026-12 的新版）沒有加：它的文字編碼器要作者自己的 ComfyUI 節點，核心 ComfyUI 的 Anima 只支援原本 0.6B 的，
+這裡沒辦法驗證。
 
 **參考圖（IP-Adapter，只限 SDXL 系底模）**：圖片分頁「進階微調」裡放一張圖，選要學什麼 ——
 只學畫風／只學構圖／畫風＋構圖／全部。**沒有原本那支 LoRA 時，這就是一次性的 LoRA，不用訓練。**
@@ -185,11 +199,12 @@ MiniMax H3 光權重就 44GB、建議 24GB 顯存；10GB 的卡跑得動但非�
   只認這台電腦開機時產生的隨機憑證，其他人拿到網址也只會得到 401。
 - 用雲端時，你的輸入圖、提詞、成品會經過你租的那台機器。Hugging Face token、CivitAI key 會交給那台機器去下載模型，
   而且只會送去 huggingface.co / civitai.com（換網域的轉址會拿掉憑證）。Runpod key 不會送進機器。
-- 機器用的是 Runpod 官方 `runpod/comfyui` 映像，但 ComfyUI 本身會在開機時裝成這個 app 驗證過的固定版本（v0.45.0）。
+- 機器用的是 Runpod 官方 `runpod/comfyui` 映像，但 ComfyUI 本身會在開機時裝成這個 app 驗證過的固定版本（v0.49.2）。
 
 **驗證到哪裡**：Runpod 的每個 API 欄位都照官方 REST API v2 規格（2026-11-12 讀的；v1 在 2026-11-15 停用）寫，
-測試裡有一個照規格嚴格檢查欄位的假 Runpod。開機腳本、雲端 agent、驗證門在這個專案的容器裡用真的 ComfyUI 0.45.0（CPU）實跑過：
-缺檔偵測 → 上傳 → ComfyUI 看得到 → 透過驗證門跑完一個工作。**但沒有實際租過 Runpod、也沒有在雲端 GPU 上生成過** ——
+測試裡有一個照規格嚴格檢查欄位的假 Runpod。開機腳本、雲端 agent、驗證門在這個專案的容器裡用真的 ComfyUI（CPU）實跑過：
+0.45.0 時跑過缺檔偵測 → 上傳 → ComfyUI 看得到 → 透過驗證門跑完一個工作；換成 0.49.2 之後重跑了整個開機
+（三個節點套件都載入成功）、沒帶憑證會被擋（401），以及透過驗證門跑完一個工作。**但沒有實際租過 Runpod、也沒有在雲端 GPU 上生成過** ——
 第一次真正開機會在你的帳號上發生。開機紀錄會即時顯示在卡片上，有問題貼給我看。
 
 ---

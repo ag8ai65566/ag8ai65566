@@ -66,7 +66,7 @@ UA = "wan-video/1.0 (+local ComfyUI front-end)"
 # because all three name something that will move: the image tag, the ComfyUI
 # release, and the branch this repository happens to live on today.
 IMAGE_DEFAULT = "runpod/comfyui:latest"
-COMFY_REF_DEFAULT = "v0.45.0"
+COMFY_REF_DEFAULT = "v0.49.2"
 REPO_RAW_DEFAULT = ("https://raw.githubusercontent.com/ag8ai65566/ag8ai65566/"
                     "claude/local-image-to-animation-ai-375zyw/wan-video")
 

@@ -118,6 +118,10 @@ class HubFile:
             return "text_encoders"
         if "controlnet" in lower:
             return "controlnet"
+        # Model patches (Anima's ControlNet-LLLite, as Comfy-Org packs them)
+        # are read by ModelPatchLoader from their own folder.
+        if "model_patches/" in lower or "lllite" in lower:
+            return "model_patches"
         if "lora" in lower or "adapter" in lower:
             return "loras"
         if "diffusion_model" in lower or "unet" in lower:

@@ -1,12 +1,64 @@
 {
+ "AnimaLLLiteApply": {
+  "input": {
+   "optional": {
+    "mask": [
+     "MASK"
+    ]
+   },
+   "required": {
+    "end_percent": [
+     "FLOAT",
+     {
+      "default": 1.0,
+      "max": 1.0,
+      "min": 0.0,
+      "step": 0.001
+     }
+    ],
+    "image": [
+     "IMAGE"
+    ],
+    "model": [
+     "MODEL"
+    ],
+    "model_patch": [
+     "MODEL_PATCH"
+    ],
+    "start_percent": [
+     "FLOAT",
+     {
+      "default": 0.0,
+      "max": 1.0,
+      "min": 0.0,
+      "step": 0.001
+     }
+    ],
+    "strength": [
+     "FLOAT",
+     {
+      "default": 1.0,
+      "max": 10.0,
+      "min": -10.0,
+      "step": 0.01
+     }
+    ]
+   }
+  },
+  "output": [
+   "MODEL"
+  ]
+ },
  "BasicGuider": {
   "input": {
    "required": {
     "conditioning": [
-     "CONDITIONING"
+     "CONDITIONING",
+     {}
     ],
     "model": [
-     "MODEL"
+     "MODEL",
+     {}
     ]
    }
   },
@@ -27,20 +79,25 @@
      }
     ],
     "model": [
-     "MODEL"
+     "MODEL",
+     {}
     ],
     "scheduler": [
-     [
-      "simple",
-      "sgm_uniform",
-      "karras",
-      "exponential",
-      "ddim_uniform",
-      "beta",
-      "normal",
-      "linear_quadratic",
-      "kl_optimal"
-     ]
+     "COMBO",
+     {
+      "multiselect": false,
+      "options": [
+       "simple",
+       "sgm_uniform",
+       "karras",
+       "exponential",
+       "ddim_uniform",
+       "beta",
+       "normal",
+       "linear_quadratic",
+       "kl_optimal"
+      ]
+     }
     ],
     "steps": [
      "INT",
@@ -102,7 +159,12 @@
       "krea2",
       "joyimage",
       "mage",
-      "minimax"
+      "minimax",
+      "yue2",
+      "flux3",
+      "moss_image",
+      "fibo2",
+      "pan2"
      ]
     ]
    }
@@ -202,7 +264,8 @@
      }
     ],
     "image": [
-     "IMAGE"
+     "IMAGE",
+     {}
     ],
     "low_threshold": [
      "FLOAT",
@@ -223,9 +286,7 @@
   "input": {
    "required": {
     "ckpt_name": [
-     [
-      "Illustrious-XL-v0.1.safetensors"
-     ],
+     [],
      {
       "tooltip": "The name of the checkpoint (model) to load."
      }
@@ -236,6 +297,18 @@
    "MODEL",
    "CLIP",
    "VAE"
+  ]
+ },
+ "ConditioningZeroOut": {
+  "input": {
+   "required": {
+    "conditioning": [
+     "CONDITIONING"
+    ]
+   }
+  },
+  "output": [
+   "CONDITIONING"
   ]
  },
  "ControlNetApplyAdvanced": {
@@ -296,11 +369,7 @@
   "input": {
    "required": {
     "control_net_name": [
-     [
-      "controlnet-union-sdxl-promax.safetensors",
-      "controlnet-canny-sdxl-v2.safetensors",
-      "controlnet-scribble-sdxl.safetensors"
-     ]
+     []
     ]
    }
   },
@@ -318,14 +387,60 @@
      }
     ],
     "bit_depth": [
-     "INT",
+     "COMBO",
      {
-      "default": 8,
-      "display": "number",
-      "max": 10,
-      "min": 8,
-      "step": 2,
-      "tooltip": "Bit depth of the created video. 10-bit keeps smoother gradients with less banding, but some players and downstream nodes may not support it."
+      "default": "auto",
+      "multiselect": false,
+      "options": [
+       "auto",
+       8,
+       10
+      ],
+      "tooltip": "Auto uses 8-bit for sRGB and 10-bit for HDR. Explicit 8-bit and 10-bit choices are independent of colorspace."
+     }
+    ],
+    "chroma_subsampling": [
+     "COMBO",
+     {
+      "default": "auto",
+      "multiselect": false,
+      "options": [
+       "auto",
+       "444",
+       "422",
+       "420",
+       "none"
+      ],
+      "tooltip": "444 keeps full color resolution, 422 halves horizontal color resolution, and 420 halves both axes. Auto uses the codec default. Unsupported choices use the closest supported mode and print a console warning."
+     }
+    ],
+    "codec": [
+     "COMBO",
+     {
+      "advanced": true,
+      "default": "none",
+      "multiselect": false,
+      "options": [
+       "none",
+       "auto",
+       "h264",
+       "av1",
+       "prores"
+      ],
+      "tooltip": "Optionally encode the video immediately. None keeps the images in tensor form; Auto uses H.264."
+     }
+    ],
+    "color_space": [
+     "COMBO",
+     {
+      "default": "sRGB",
+      "multiselect": false,
+      "options": [
+       "sRGB",
+       "HDR",
+       "HDR PQ"
+      ],
+      "tooltip": "Colorspace of the input images. HDR selects BT.2020/HLG and HDR PQ selects BT.2020/PQ."
      }
     ]
    },
@@ -393,6 +508,41 @@
    "CLIP"
   ]
  },
+ "EmptyFlux2LatentImage": {
+  "input": {
+   "required": {
+    "batch_size": [
+     "INT",
+     {
+      "default": 1,
+      "max": 4096,
+      "min": 1
+     }
+    ],
+    "height": [
+     "INT",
+     {
+      "default": 1024,
+      "max": 16384,
+      "min": 16,
+      "step": 16
+     }
+    ],
+    "width": [
+     "INT",
+     {
+      "default": 1024,
+      "max": 16384,
+      "min": 16,
+      "step": 16
+     }
+    ]
+   }
+  },
+  "output": [
+   "LATENT"
+  ]
+ },
  "EmptyLatentImage": {
   "input": {
    "required": {
@@ -408,7 +558,7 @@
     "height": [
      "INT",
      {
-      "default": 512,
+      "default": 1024,
       "max": 16384,
       "min": 16,
       "step": 8,
@@ -418,11 +568,46 @@
     "width": [
      "INT",
      {
-      "default": 512,
+      "default": 1024,
       "max": 16384,
       "min": 16,
       "step": 8,
       "tooltip": "The width of the latent images in pixels."
+     }
+    ]
+   }
+  },
+  "output": [
+   "LATENT"
+  ]
+ },
+ "EmptySD3LatentImage": {
+  "input": {
+   "required": {
+    "batch_size": [
+     "INT",
+     {
+      "default": 1,
+      "max": 4096,
+      "min": 1
+     }
+    ],
+    "height": [
+     "INT",
+     {
+      "default": 1024,
+      "max": 16384,
+      "min": 16,
+      "step": 16
+     }
+    ],
+    "width": [
+     "INT",
+     {
+      "default": 1024,
+      "max": 16384,
+      "min": 16,
+      "step": 16
      }
     ]
    }
@@ -594,6 +779,112 @@
    "LATENT"
   ]
  },
+ "IPAdapterAdvanced": {
+  "input": {
+   "optional": {
+    "attn_mask": [
+     "MASK"
+    ],
+    "clip_vision": [
+     "CLIP_VISION"
+    ],
+    "image_negative": [
+     "IMAGE"
+    ]
+   },
+   "required": {
+    "combine_embeds": [
+     [
+      "concat",
+      "add",
+      "subtract",
+      "average",
+      "norm average"
+     ]
+    ],
+    "embeds_scaling": [
+     [
+      "V only",
+      "K+V",
+      "K+V w/ C penalty",
+      "K+mean(V) w/ C penalty"
+     ]
+    ],
+    "end_at": [
+     "FLOAT",
+     {
+      "default": 1.0,
+      "max": 1.0,
+      "min": 0.0,
+      "step": 0.001
+     }
+    ],
+    "image": [
+     "IMAGE"
+    ],
+    "ipadapter": [
+     "IPADAPTER"
+    ],
+    "model": [
+     "MODEL"
+    ],
+    "start_at": [
+     "FLOAT",
+     {
+      "default": 0.0,
+      "max": 1.0,
+      "min": 0.0,
+      "step": 0.001
+     }
+    ],
+    "weight": [
+     "FLOAT",
+     {
+      "default": 1.0,
+      "max": 5,
+      "min": -1,
+      "step": 0.05
+     }
+    ],
+    "weight_type": [
+     [
+      "linear",
+      "ease in",
+      "ease out",
+      "ease in-out",
+      "reverse in-out",
+      "weak input",
+      "weak output",
+      "weak middle",
+      "strong middle",
+      "style transfer",
+      "composition",
+      "strong style transfer",
+      "style and composition",
+      "style transfer precise",
+      "composition precise"
+     ]
+    ]
+   }
+  },
+  "output": [
+   "MODEL"
+  ]
+ },
+ "IPAdapterModelLoader": {
+  "input": {
+   "required": {
+    "ipadapter_file": [
+     [
+      "ip-adapter-plus_sdxl_vit-h.safetensors"
+     ]
+    ]
+   }
+  },
+  "output": [
+   "IPADAPTER"
+  ]
+ },
  "ImageBatch": {
   "input": {
    "required": {
@@ -601,6 +892,18 @@
      "IMAGE"
     ],
     "image2": [
+     "IMAGE"
+    ]
+   }
+  },
+  "output": [
+   "IMAGE"
+  ]
+ },
+ "ImageInvert": {
+  "input": {
+   "required": {
+    "image": [
      "IMAGE"
     ]
    }
@@ -732,6 +1035,7 @@
       "dpm_2",
       "dpm_2_ancestral",
       "lms",
+      "ab3",
       "dpm_fast",
       "dpm_adaptive",
       "dpmpp_2s_ancestral",
@@ -751,6 +1055,7 @@
       "ipndm",
       "ipndm_v",
       "deis",
+      "cfgpp_ud10_ab",
       "res_multistep",
       "res_multistep_cfg_pp",
       "res_multistep_ancestral",
@@ -885,6 +1190,7 @@
       "dpm_2",
       "dpm_2_ancestral",
       "lms",
+      "ab3",
       "dpm_fast",
       "dpm_adaptive",
       "dpmpp_2s_ancestral",
@@ -904,6 +1210,7 @@
       "ipndm",
       "ipndm_v",
       "deis",
+      "cfgpp_ud10_ab",
       "res_multistep",
       "res_multistep_cfg_pp",
       "res_multistep_ancestral",
@@ -960,52 +1267,58 @@
   "input": {
    "required": {
     "sampler_name": [
-     [
-      "euler",
-      "euler_cfg_pp",
-      "euler_ancestral",
-      "euler_ancestral_cfg_pp",
-      "heun",
-      "heunpp2",
-      "exp_heun_2_x0",
-      "exp_heun_2_x0_sde",
-      "dpm_2",
-      "dpm_2_ancestral",
-      "lms",
-      "dpm_fast",
-      "dpm_adaptive",
-      "dpmpp_2s_ancestral",
-      "dpmpp_2s_ancestral_cfg_pp",
-      "dpmpp_sde",
-      "dpmpp_sde_gpu",
-      "dpmpp_2m",
-      "dpmpp_2m_cfg_pp",
-      "dpmpp_2m_sde",
-      "dpmpp_2m_sde_gpu",
-      "dpmpp_2m_sde_heun",
-      "dpmpp_2m_sde_heun_gpu",
-      "dpmpp_3m_sde",
-      "dpmpp_3m_sde_gpu",
-      "ddpm",
-      "lcm",
-      "ipndm",
-      "ipndm_v",
-      "deis",
-      "res_multistep",
-      "res_multistep_cfg_pp",
-      "res_multistep_ancestral",
-      "res_multistep_ancestral_cfg_pp",
-      "gradient_estimation",
-      "gradient_estimation_cfg_pp",
-      "er_sde",
-      "seeds_2",
-      "seeds_3",
-      "sa_solver",
-      "sa_solver_pece",
-      "ddim",
-      "uni_pc",
-      "uni_pc_bh2"
-     ]
+     "COMBO",
+     {
+      "multiselect": false,
+      "options": [
+       "euler",
+       "euler_cfg_pp",
+       "euler_ancestral",
+       "euler_ancestral_cfg_pp",
+       "heun",
+       "heunpp2",
+       "exp_heun_2_x0",
+       "exp_heun_2_x0_sde",
+       "dpm_2",
+       "dpm_2_ancestral",
+       "lms",
+       "ab3",
+       "dpm_fast",
+       "dpm_adaptive",
+       "dpmpp_2s_ancestral",
+       "dpmpp_2s_ancestral_cfg_pp",
+       "dpmpp_sde",
+       "dpmpp_sde_gpu",
+       "dpmpp_2m",
+       "dpmpp_2m_cfg_pp",
+       "dpmpp_2m_sde",
+       "dpmpp_2m_sde_gpu",
+       "dpmpp_2m_sde_heun",
+       "dpmpp_2m_sde_heun_gpu",
+       "dpmpp_3m_sde",
+       "dpmpp_3m_sde_gpu",
+       "ddpm",
+       "lcm",
+       "ipndm",
+       "ipndm_v",
+       "deis",
+       "cfgpp_ud10_ab",
+       "res_multistep",
+       "res_multistep_cfg_pp",
+       "res_multistep_ancestral",
+       "res_multistep_ancestral_cfg_pp",
+       "gradient_estimation",
+       "gradient_estimation_cfg_pp",
+       "er_sde",
+       "seeds_2",
+       "seeds_3",
+       "sa_solver",
+       "sa_solver_pece",
+       "ddim",
+       "uni_pc",
+       "uni_pc_bh2"
+      ]
+     }
     ]
    }
   },
@@ -1062,9 +1375,7 @@
   "input": {
    "required": {
     "image": [
-     [
-      "example.png"
-     ],
+     [],
      {
       "image_upload": true
      }
@@ -1086,9 +1397,7 @@
      }
     ],
     "lora_name": [
-     [
-      "my_style.safetensors"
-     ],
+     [],
      {
       "tooltip": "The name of the LoRA."
      }
@@ -1130,9 +1439,7 @@
   "input": {
    "required": {
     "lora_name": [
-     [
-      "my_style.safetensors"
-     ]
+     []
     ],
     "model": [
      "MODEL"
@@ -1156,15 +1463,18 @@
   "input": {
    "optional": {
     "first_frame": [
-     "IMAGE"
+     "IMAGE",
+     {}
     ],
     "last_frame": [
-     "IMAGE"
+     "IMAGE",
+     {}
     ]
    },
    "required": {
     "clip": [
-     "CLIP"
+     "CLIP",
+     {}
     ],
     "height": [
      "INT",
@@ -1181,7 +1491,8 @@
       "default": 124,
       "max": 3600,
       "min": 5,
-      "step": 17
+      "step": 17,
+      "tooltip": "Frame count at 24 fps, snapped up to the model's 17k+5 grid (124 = ~5s; trained range is ~124-362, longer is untested)"
      }
     ],
     "prompt": [
@@ -1192,7 +1503,8 @@
      }
     ],
     "vae": [
-     "VAE"
+     "VAE",
+     {}
     ],
     "width": [
      "INT",
@@ -1208,6 +1520,51 @@
   "output": [
    "CONDITIONING",
    "LATENT"
+  ]
+ },
+ "ModelPatchLoader": {
+  "input": {
+   "required": {
+    "name": [
+     []
+    ]
+   }
+  },
+  "output": [
+   "MODEL_PATCH"
+  ]
+ },
+ "ModelSamplingAuraFlow": {
+  "input": {
+   "optional": {
+    "sampling": [
+     [
+      "flow",
+      "img_to_img_velocity"
+     ],
+     {
+      "advanced": true,
+      "default": "flow"
+     }
+    ]
+   },
+   "required": {
+    "model": [
+     "MODEL"
+    ],
+    "shift": [
+     "FLOAT",
+     {
+      "default": 1.73,
+      "max": 100.0,
+      "min": 0.0,
+      "step": 0.01
+     }
+    ]
+   }
+  },
+  "output": [
+   "MODEL"
   ]
  },
  "ModelSamplingSD3": {
@@ -1247,6 +1604,46 @@
       "round": 0.01,
       "step": 0.01
      }
+    ]
+   }
+  },
+  "output": [
+   "MODEL"
+  ]
+ },
+ "QwenImage21Cache": {
+  "input": {
+   "required": {
+    "device": [
+     "COMBO",
+     {
+      "default": "auto",
+      "multiselect": false,
+      "options": [
+       "auto",
+       "gpu",
+       "cpu",
+       "off"
+      ],
+      "tooltip": "auto uses spare VRAM, then RAM. cpu (RAM) is prefetched behind compute and costs little speed. off recomputes the prefix every step, which is slower but is the one way to rule the cache out."
+     }
+    ],
+    "dtype": [
+     "COMBO",
+     {
+      "default": "default",
+      "multiselect": false,
+      "options": [
+       "default",
+       "int8",
+       "int4"
+      ],
+      "tooltip": "Storage precision. default is lossless. int8 halves the cache at about bf16 accuracy, int4 quarters it but roughly doubles the per-step error."
+     }
+    ],
+    "model": [
+     "MODEL",
+     {}
     ]
    }
   },
@@ -1317,19 +1714,24 @@
   "input": {
    "required": {
     "guider": [
-     "GUIDER"
+     "GUIDER",
+     {}
     ],
     "latent_image": [
-     "LATENT"
+     "LATENT",
+     {}
     ],
     "noise": [
-     "NOISE"
+     "NOISE",
+     {}
     ],
     "sampler": [
-     "SAMPLER"
+     "SAMPLER",
+     {}
     ],
     "sigmas": [
-     "SIGMAS"
+     "SIGMAS",
+     {}
     ]
    }
   },
@@ -1436,10 +1838,11 @@
      "PROMPT"
     ]
    },
-   "required": {
+   "optional": {
     "codec": [
      "COMFY_DYNAMICCOMBO_V3",
      {
+      "hidden": true,
       "options": [
        {
         "inputs": {
@@ -1467,7 +1870,7 @@
                 "crf": [
                  "FLOAT",
                  {
-                  "default": 23.0,
+                  "default": 18.0,
                   "max": 51.0,
                   "min": 0.0,
                   "step": 1.0,
@@ -1479,18 +1882,66 @@
               "key": "re-encode"
              }
             ],
-            "tooltip": "Automatic preserves compatible H.264 streams. Re-encode applies a custom CRF."
+            "tooltip": "Automatic preserves compatible H.264 streams. Re-encode applies custom encoding options."
            }
           ]
          },
          "required": {}
         },
         "key": "h264"
+       },
+       {
+        "inputs": {
+         "optional": {
+          "encoding": [
+           "COMFY_DYNAMICCOMBO_V3",
+           {
+            "display_name": "encoding mode",
+            "options": [
+             {
+              "inputs": {
+               "required": {}
+              },
+              "key": "auto"
+             },
+             {
+              "inputs": {
+               "required": {
+                "crf": [
+                 "FLOAT",
+                 {
+                  "default": 24.0,
+                  "max": 63.0,
+                  "min": 0.0,
+                  "step": 1.0,
+                  "tooltip": "Lower values produce higher quality and larger files."
+                 }
+                ]
+               }
+              },
+              "key": "re-encode"
+             }
+            ],
+            "tooltip": "Automatic preserves compatible AV1 streams. Re-encode applies custom encoding options."
+           }
+          ]
+         },
+         "required": {}
+        },
+        "key": "av1"
+       },
+       {
+        "inputs": {
+         "required": {}
+        },
+        "key": "prores"
        }
       ],
-      "tooltip": "The codec to use for the video."
+      "tooltip": "The output video codec. Auto preserves a compatible source stream. H.264 and AV1 re-encoding support SDR, HDR (HLG), and HDR PQ."
      }
-    ],
+    ]
+   },
+   "required": {
     "filename_prefix": [
      "STRING",
      {
@@ -1500,15 +1951,408 @@
      }
     ],
     "format": [
-     "COMBO",
+     "COMFY_DYNAMICCOMBO_V3",
      {
-      "default": "auto",
-      "multiselect": false,
       "options": [
-       "auto",
-       "mp4"
+       {
+        "inputs": {
+         "required": {
+          "codec": [
+           "COMFY_DYNAMICCOMBO_V3",
+           {
+            "options": [
+             {
+              "inputs": {
+               "required": {}
+              },
+              "key": "auto"
+             },
+             {
+              "inputs": {
+               "optional": {
+                "encoding": [
+                 "COMFY_DYNAMICCOMBO_V3",
+                 {
+                  "display_name": "encoding mode",
+                  "options": [
+                   {
+                    "inputs": {
+                     "required": {}
+                    },
+                    "key": "auto"
+                   },
+                   {
+                    "inputs": {
+                     "required": {
+                      "crf": [
+                       "FLOAT",
+                       {
+                        "default": 18.0,
+                        "max": 51.0,
+                        "min": 0.0,
+                        "step": 1.0,
+                        "tooltip": "Lower values produce higher quality and larger files."
+                       }
+                      ]
+                     }
+                    },
+                    "key": "re-encode"
+                   }
+                  ],
+                  "tooltip": "Automatic preserves compatible H.264 streams. Re-encode applies custom encoding options."
+                 }
+                ]
+               },
+               "required": {}
+              },
+              "key": "h264"
+             },
+             {
+              "inputs": {
+               "optional": {
+                "encoding": [
+                 "COMFY_DYNAMICCOMBO_V3",
+                 {
+                  "display_name": "encoding mode",
+                  "options": [
+                   {
+                    "inputs": {
+                     "required": {}
+                    },
+                    "key": "auto"
+                   },
+                   {
+                    "inputs": {
+                     "required": {
+                      "crf": [
+                       "FLOAT",
+                       {
+                        "default": 24.0,
+                        "max": 63.0,
+                        "min": 0.0,
+                        "step": 1.0,
+                        "tooltip": "Lower values produce higher quality and larger files."
+                       }
+                      ]
+                     }
+                    },
+                    "key": "re-encode"
+                   }
+                  ],
+                  "tooltip": "Automatic preserves compatible AV1 streams. Re-encode applies custom encoding options."
+                 }
+                ]
+               },
+               "required": {}
+              },
+              "key": "av1"
+             },
+             {
+              "inputs": {
+               "required": {}
+              },
+              "key": "prores"
+             }
+            ],
+            "tooltip": "The output video codec. Auto preserves a compatible source stream. H.264 and AV1 re-encoding support SDR, HDR (HLG), and HDR PQ."
+           }
+          ]
+         }
+        },
+        "key": "auto"
+       },
+       {
+        "inputs": {
+         "required": {
+          "codec": [
+           "COMFY_DYNAMICCOMBO_V3",
+           {
+            "options": [
+             {
+              "inputs": {
+               "required": {}
+              },
+              "key": "auto"
+             },
+             {
+              "inputs": {
+               "optional": {
+                "encoding": [
+                 "COMFY_DYNAMICCOMBO_V3",
+                 {
+                  "display_name": "encoding mode",
+                  "options": [
+                   {
+                    "inputs": {
+                     "required": {}
+                    },
+                    "key": "auto"
+                   },
+                   {
+                    "inputs": {
+                     "required": {
+                      "crf": [
+                       "FLOAT",
+                       {
+                        "default": 18.0,
+                        "max": 51.0,
+                        "min": 0.0,
+                        "step": 1.0,
+                        "tooltip": "Lower values produce higher quality and larger files."
+                       }
+                      ]
+                     }
+                    },
+                    "key": "re-encode"
+                   }
+                  ],
+                  "tooltip": "Automatic preserves compatible H.264 streams. Re-encode applies custom encoding options."
+                 }
+                ]
+               },
+               "required": {}
+              },
+              "key": "h264"
+             },
+             {
+              "inputs": {
+               "optional": {
+                "encoding": [
+                 "COMFY_DYNAMICCOMBO_V3",
+                 {
+                  "display_name": "encoding mode",
+                  "options": [
+                   {
+                    "inputs": {
+                     "required": {}
+                    },
+                    "key": "auto"
+                   },
+                   {
+                    "inputs": {
+                     "required": {
+                      "crf": [
+                       "FLOAT",
+                       {
+                        "default": 24.0,
+                        "max": 63.0,
+                        "min": 0.0,
+                        "step": 1.0,
+                        "tooltip": "Lower values produce higher quality and larger files."
+                       }
+                      ]
+                     }
+                    },
+                    "key": "re-encode"
+                   }
+                  ],
+                  "tooltip": "Automatic preserves compatible AV1 streams. Re-encode applies custom encoding options."
+                 }
+                ]
+               },
+               "required": {}
+              },
+              "key": "av1"
+             }
+            ],
+            "tooltip": "The output video codec. Auto preserves a compatible source stream. H.264 and AV1 re-encoding support SDR, HDR (HLG), and HDR PQ."
+           }
+          ]
+         }
+        },
+        "key": "mp4"
+       },
+       {
+        "inputs": {
+         "required": {
+          "codec": [
+           "COMFY_DYNAMICCOMBO_V3",
+           {
+            "options": [
+             {
+              "inputs": {
+               "required": {}
+              },
+              "key": "auto"
+             },
+             {
+              "inputs": {
+               "optional": {
+                "encoding": [
+                 "COMFY_DYNAMICCOMBO_V3",
+                 {
+                  "display_name": "encoding mode",
+                  "options": [
+                   {
+                    "inputs": {
+                     "required": {}
+                    },
+                    "key": "auto"
+                   },
+                   {
+                    "inputs": {
+                     "required": {
+                      "crf": [
+                       "FLOAT",
+                       {
+                        "default": 18.0,
+                        "max": 51.0,
+                        "min": 0.0,
+                        "step": 1.0,
+                        "tooltip": "Lower values produce higher quality and larger files."
+                       }
+                      ]
+                     }
+                    },
+                    "key": "re-encode"
+                   }
+                  ],
+                  "tooltip": "Automatic preserves compatible H.264 streams. Re-encode applies custom encoding options."
+                 }
+                ]
+               },
+               "required": {}
+              },
+              "key": "h264"
+             },
+             {
+              "inputs": {
+               "optional": {
+                "encoding": [
+                 "COMFY_DYNAMICCOMBO_V3",
+                 {
+                  "display_name": "encoding mode",
+                  "options": [
+                   {
+                    "inputs": {
+                     "required": {}
+                    },
+                    "key": "auto"
+                   },
+                   {
+                    "inputs": {
+                     "required": {
+                      "crf": [
+                       "FLOAT",
+                       {
+                        "default": 24.0,
+                        "max": 63.0,
+                        "min": 0.0,
+                        "step": 1.0,
+                        "tooltip": "Lower values produce higher quality and larger files."
+                       }
+                      ]
+                     }
+                    },
+                    "key": "re-encode"
+                   }
+                  ],
+                  "tooltip": "Automatic preserves compatible AV1 streams. Re-encode applies custom encoding options."
+                 }
+                ]
+               },
+               "required": {}
+              },
+              "key": "av1"
+             },
+             {
+              "inputs": {
+               "required": {}
+              },
+              "key": "prores"
+             }
+            ],
+            "tooltip": "The output video codec. Auto preserves a compatible source stream. H.264 and AV1 re-encoding support SDR, HDR (HLG), and HDR PQ."
+           }
+          ]
+         }
+        },
+        "key": "mkv"
+       },
+       {
+        "inputs": {
+         "required": {
+          "codec": [
+           "COMFY_DYNAMICCOMBO_V3",
+           {
+            "options": [
+             {
+              "inputs": {
+               "required": {}
+              },
+              "key": "auto"
+             },
+             {
+              "inputs": {
+               "optional": {
+                "encoding": [
+                 "COMFY_DYNAMICCOMBO_V3",
+                 {
+                  "display_name": "encoding mode",
+                  "options": [
+                   {
+                    "inputs": {
+                     "required": {}
+                    },
+                    "key": "auto"
+                   },
+                   {
+                    "inputs": {
+                     "required": {
+                      "crf": [
+                       "FLOAT",
+                       {
+                        "default": 24.0,
+                        "max": 63.0,
+                        "min": 0.0,
+                        "step": 1.0,
+                        "tooltip": "Lower values produce higher quality and larger files."
+                       }
+                      ]
+                     }
+                    },
+                    "key": "re-encode"
+                   }
+                  ],
+                  "tooltip": "Automatic preserves compatible AV1 streams. Re-encode applies custom encoding options."
+                 }
+                ]
+               },
+               "required": {}
+              },
+              "key": "av1"
+             }
+            ],
+            "tooltip": "The output video codec. Auto preserves a compatible source stream. H.264 and AV1 re-encoding support SDR, HDR (HLG), and HDR PQ."
+           }
+          ]
+         }
+        },
+        "key": "webm"
+       },
+       {
+        "inputs": {
+         "required": {
+          "codec": [
+           "COMFY_DYNAMICCOMBO_V3",
+           {
+            "options": [
+             {
+              "inputs": {
+               "required": {}
+              },
+              "key": "prores"
+             }
+            ],
+            "tooltip": "The output video codec. Auto preserves a compatible source stream. H.264 and AV1 re-encoding support SDR, HDR (HLG), and HDR PQ."
+           }
+          ]
+         }
+        },
+        "key": "mov"
+       }
       ],
-      "tooltip": "The format to save the video as."
+      "tooltip": "Auto uses MOV for ProRes, WebM for AV1, and MP4 otherwise."
      }
     ],
     "video": [
@@ -1527,11 +2371,13 @@
   "input": {
    "required": {
     "control_net": [
-     "CONTROL_NET"
+     "CONTROL_NET",
+     {}
     ],
     "type": [
      "COMBO",
      {
+      "multiselect": false,
       "options": [
        "auto",
        "openpose",
@@ -1549,6 +2395,86 @@
   },
   "output": [
    "CONTROL_NET"
+  ]
+ },
+ "TextEncodeQwenImage21": {
+  "input": {
+   "optional": {
+    "vae": [
+     "VAE",
+     {}
+    ]
+   },
+   "required": {
+    "clip": [
+     "CLIP",
+     {}
+    ],
+    "images": [
+     "COMFY_AUTOGROW_V3",
+     {
+      "template": {
+       "input": {
+        "required": {
+         "image": [
+          "IMAGE",
+          {}
+         ]
+        }
+       },
+       "min": 0,
+       "names": [
+        "image_1",
+        "image_2",
+        "image_3",
+        "image_4",
+        "image_5",
+        "image_6",
+        "image_7",
+        "image_8",
+        "image_9",
+        "image_10",
+        "image_11",
+        "image_12",
+        "image_13",
+        "image_14",
+        "image_15",
+        "image_16"
+       ]
+      },
+      "tooltip": "Reference images, seen by the text encoder and spliced into the sequence as VAE latents."
+     }
+    ],
+    "negative_prompt": [
+     "STRING",
+     {
+      "dynamicPrompts": true,
+      "multiline": true
+     }
+    ],
+    "prompt": [
+     "STRING",
+     {
+      "dynamicPrompts": true,
+      "multiline": true
+     }
+    ],
+    "resolution": [
+     "INT",
+     {
+      "default": 1024,
+      "max": 4096,
+      "min": 0,
+      "step": 32,
+      "tooltip": "Reference images are resized to about resolution x resolution pixels, at multiples of 32, preserving aspect ratio. 0 keeps each reference at its own size, rounded to a multiple of 32. "
+     }
+    ]
+   }
+  },
+  "output": [
+   "CONDITIONING",
+   "CONDITIONING",
+   "LATENT"
   ]
  },
  "UNETLoader": {
@@ -1596,9 +2522,7 @@
      "COMBO",
      {
       "multiselect": false,
-      "options": [
-       "4x-UltraSharp.pth"
-      ]
+      "options": []
      }
     ]
    }
@@ -1632,10 +2556,12 @@
   "input": {
    "required": {
     "samples": [
-     "LATENT"
+     "LATENT",
+     {}
     ],
     "vae": [
-     "VAE"
+     "VAE",
+     {}
     ]
    }
   },
@@ -1720,7 +2646,6 @@
    "required": {
     "vae_name": [
      [
-      "sdxl.vae.safetensors",
       "pixel_space"
      ]
     ]
@@ -1791,6 +2716,12 @@
      "CLIP_VISION_OUTPUT",
      {}
     ],
+    "ref_pad_image": [
+     "IMAGE",
+     {
+      "tooltip": "Fills the padding frames of the image conditioning with this image instead of gray, anchoring identity without pinning frames (SVI-style anti-drift padding, used by models such as ID-V2V)."
+     }
+    ],
     "start_image": [
      "IMAGE",
      {}
@@ -1850,312 +2781,6 @@
    "CONDITIONING",
    "CONDITIONING",
    "LATENT"
-  ]
- },
- "ModelSamplingAuraFlow": {
-  "input": {
-   "required": {
-    "model": [
-     "MODEL"
-    ],
-    "shift": [
-     "FLOAT",
-     {
-      "default": 1.73,
-      "min": 0.0,
-      "max": 100.0,
-      "step": 0.01
-     }
-    ]
-   },
-   "optional": {
-    "sampling": [
-     [
-      "flow",
-      "img_to_img_velocity"
-     ],
-     {
-      "default": "flow",
-      "advanced": true
-     }
-    ]
-   }
-  },
-  "output": [
-   "MODEL"
-  ]
- },
- "EmptySD3LatentImage": {
-  "input": {
-   "required": {
-    "width": [
-     "INT",
-     {
-      "default": 1024,
-      "min": 16,
-      "max": 16384,
-      "step": 16
-     }
-    ],
-    "height": [
-     "INT",
-     {
-      "default": 1024,
-      "min": 16,
-      "max": 16384,
-      "step": 16
-     }
-    ],
-    "batch_size": [
-     "INT",
-     {
-      "default": 1,
-      "min": 1,
-      "max": 4096
-     }
-    ]
-   }
-  },
-  "output": [
-   "LATENT"
-  ]
- },
- "ConditioningZeroOut": {
-  "input": {
-   "required": {
-    "conditioning": [
-     "CONDITIONING"
-    ]
-   }
-  },
-  "output": [
-   "CONDITIONING"
-  ]
- },
- "IPAdapterModelLoader": {
-  "input": {
-   "required": {
-    "ipadapter_file": [
-     [
-      "ip-adapter-plus_sdxl_vit-h.safetensors"
-     ]
-    ]
-   }
-  },
-  "output": [
-   "IPADAPTER"
-  ]
- },
- "IPAdapterAdvanced": {
-  "input": {
-   "required": {
-    "model": [
-     "MODEL"
-    ],
-    "ipadapter": [
-     "IPADAPTER"
-    ],
-    "image": [
-     "IMAGE"
-    ],
-    "weight": [
-     "FLOAT",
-     {
-      "default": 1.0,
-      "min": -1,
-      "max": 5,
-      "step": 0.05
-     }
-    ],
-    "weight_type": [
-     [
-      "linear",
-      "ease in",
-      "ease out",
-      "ease in-out",
-      "reverse in-out",
-      "weak input",
-      "weak output",
-      "weak middle",
-      "strong middle",
-      "style transfer",
-      "composition",
-      "strong style transfer",
-      "style and composition",
-      "style transfer precise",
-      "composition precise"
-     ]
-    ],
-    "combine_embeds": [
-     [
-      "concat",
-      "add",
-      "subtract",
-      "average",
-      "norm average"
-     ]
-    ],
-    "start_at": [
-     "FLOAT",
-     {
-      "default": 0.0,
-      "min": 0.0,
-      "max": 1.0,
-      "step": 0.001
-     }
-    ],
-    "end_at": [
-     "FLOAT",
-     {
-      "default": 1.0,
-      "min": 0.0,
-      "max": 1.0,
-      "step": 0.001
-     }
-    ],
-    "embeds_scaling": [
-     [
-      "V only",
-      "K+V",
-      "K+V w/ C penalty",
-      "K+mean(V) w/ C penalty"
-     ]
-    ]
-   },
-   "optional": {
-    "image_negative": [
-     "IMAGE"
-    ],
-    "attn_mask": [
-     "MASK"
-    ],
-    "clip_vision": [
-     "CLIP_VISION"
-    ]
-   }
-  },
-  "output": [
-   "MODEL"
-  ]
- },
- "TextEncodeQwenImage21": {
-  "input": {
-   "required": {
-    "clip": [
-     "CLIP",
-     {}
-    ],
-    "prompt": [
-     "STRING",
-     {
-      "multiline": true,
-      "dynamicPrompts": true
-     }
-    ],
-    "negative_prompt": [
-     "STRING",
-     {
-      "multiline": true,
-      "dynamicPrompts": true
-     }
-    ],
-    "resolution": [
-     "INT",
-     {
-      "tooltip": "Reference images are resized to about resolution x resolution pixels, at multiples of 32, preserving aspect ratio. 0 keeps each reference at its own size, rounded to a multiple of 32. ",
-      "default": 1024,
-      "min": 0,
-      "max": 4096,
-      "step": 32
-     }
-    ],
-    "images": [
-     "COMFY_AUTOGROW_V3",
-     {
-      "tooltip": "Reference images, seen by the text encoder and spliced into the sequence as VAE latents.",
-      "template": {
-       "input": {
-        "required": {
-         "image": [
-          "IMAGE",
-          {}
-         ]
-        }
-       },
-       "names": [
-        "image_1",
-        "image_2",
-        "image_3",
-        "image_4",
-        "image_5",
-        "image_6",
-        "image_7",
-        "image_8",
-        "image_9",
-        "image_10",
-        "image_11",
-        "image_12",
-        "image_13",
-        "image_14",
-        "image_15",
-        "image_16"
-       ],
-       "min": 0
-      }
-     }
-    ]
-   },
-   "optional": {
-    "vae": [
-     "VAE",
-     {}
-    ]
-   }
-  },
-  "output": [
-   "CONDITIONING",
-   "CONDITIONING",
-   "LATENT"
-  ]
- },
- "QwenImage21Cache": {
-  "input": {
-   "required": {
-    "model": [
-     "MODEL",
-     {}
-    ],
-    "device": [
-     "COMBO",
-     {
-      "tooltip": "auto uses spare VRAM, then RAM. cpu (RAM) is prefetched behind compute and costs little speed. off recomputes the prefix every step, which is slower but is the one way to rule the cache out.",
-      "default": "auto",
-      "multiselect": false,
-      "options": [
-       "auto",
-       "gpu",
-       "cpu",
-       "off"
-      ]
-     }
-    ],
-    "dtype": [
-     "COMBO",
-     {
-      "tooltip": "Storage precision. default is lossless. int8 halves the cache at about bf16 accuracy, int4 quarters it but roughly doubles the per-step error.",
-      "default": "default",
-      "multiselect": false,
-      "options": [
-       "default",
-       "int8",
-       "int4"
-      ]
-     }
-    ]
-   }
-  },
-  "output": [
-   "MODEL"
   ]
  }
 }

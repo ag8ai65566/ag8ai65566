@@ -24,7 +24,7 @@ set -uo pipefail
 
 ROOT="${WAN_ROOT:-/workspace/wan}"
 RAW="${WAN_REPO_RAW:-}"
-REF="${WAN_COMFY_REF:-v0.45.0}"
+REF="${WAN_COMFY_REF:-v0.49.2}"
 PORT="${WAN_COMFY_PORT:-8188}"
 # ComfyUI itself listens here, on this machine only. PORT is the gate in front
 # of it (cloud/gate.py): ComfyUI has no login, and a Runpod address is public.

@@ -17,21 +17,28 @@ NEEDED = [
     "UNETLoader", "UnetLoaderGGUF", "CLIPLoader", "DualCLIPLoader", "VAELoader",
     "LoraLoaderModelOnly", "ModelSamplingSD3", "CLIPTextEncode", "LoadImage",
     "WanImageToVideo", "Wan22ImageToVideoLatent", "HunyuanVideo15ImageToVideo",
+    "MiniMaxH3ImageToVideo", "VAEDecodeAudio",
     "CLIPVisionLoader", "CLIPVisionEncode", "KSampler", "KSamplerAdvanced",
     "VAEDecode", "CreateVideo", "SaveVideo", "SaveAnimatedWEBP",
     # text-to-image
     "CheckpointLoaderSimple", "EmptyLatentImage", "LoraLoader", "CLIPSetLastLayer",
     "LatentUpscale", "SaveImage",
+    # the newer image families (Z-Image, Anima, MOSS-Image, Qwen-Image Edit)
+    "EmptySD3LatentImage", "EmptyFlux2LatentImage", "ModelSamplingAuraFlow",
+    "ConditioningZeroOut", "TextEncodeQwenImage21", "QwenImage21Cache",
+    "BasicGuider", "BasicScheduler", "KSamplerSelect", "RandomNoise", "SamplerCustomAdvanced",
     # image-to-image, upscaling, quality patches
     "VAEEncode", "ImageScale", "RepeatLatentBatch", "ImageBatch",
     "UpscaleModelLoader", "ImageUpscaleWithModel", "VAEDecodeTiled",
     "FreeU_V2", "PerturbedAttentionGuidance", "RescaleCFG",
-    # composition control
+    # composition control: SDXL ControlNets, Anima's ControlNet-LLLite
     "ControlNetLoader", "ControlNetApplyAdvanced", "SetUnionControlNetType", "Canny",
+    "ModelPatchLoader", "AnimaLLLiteApply", "ImageInvert",
+    # style reference (ComfyUI_IPAdapter_plus, a custom node package)
+    "IPAdapterModelLoader", "IPAdapterAdvanced",
     # video post-processing
     "FrameInterpolationModelLoader", "FrameInterpolate",
 ]
-
 
 # Nodes that come from custom node packages rather than core ComfyUI, so a
 # plain install never reports them. Hand-written from each package's own source
@@ -59,21 +66,25 @@ def main() -> int:
     with urllib.request.urlopen(f"{base}/object_info", timeout=120) as r:
         info = json.load(r)
 
+    target = Path(__file__).parent / "schema_core.json"
+    # Custom-node schemas a plain ComfyUI does not report (IPAdapter) are kept
+    # from the fixture being replaced, so a refresh never silently drops them.
+    previous = json.loads(target.read_text()) if target.is_file() else {}
+
     out, missing, stubbed = {}, [], []
     for name in NEEDED:
         if name in info:
             out[name] = {"input": info[name]["input"], "output": info[name].get("output", [])}
-        elif name in STUBS:
-            out[name] = STUBS[name]
+        elif name in STUBS or name in previous:
+            out[name] = STUBS.get(name) or previous[name]
             stubbed.append(name)
         else:
             missing.append(name)
 
-    target = Path(__file__).parent / "schema_core.json"
     target.write_text(json.dumps(out, indent=1, sort_keys=True) + "\n")
     print(f"wrote {len(out)} schemas to {target}")
     if stubbed:
-        print("kept hand-written stubs for custom nodes:", ", ".join(stubbed))
+        print("kept stubs / previous schemas for custom nodes:", ", ".join(stubbed))
     if missing:
         print("NOT captured and no stub available:", ", ".join(missing))
     return 1 if missing else 0

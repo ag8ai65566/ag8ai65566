@@ -80,6 +80,14 @@ class ImageModel:
     # nothing at cfg 1, so the page hides the box for them.
     zero_negative: bool = False
     licence_note: str = ""
+    # Which ControlNets this model takes (controlnets.ControlNet.family).
+    # Every SDXL checkpoint takes the "sdxl" ones; a newer family names its own
+    # kind, and "" means none exists for it.
+    controlnet_family: str = ""
+
+    @property
+    def control_family(self) -> str:
+        return "sdxl" if self.loader == "checkpoint" else self.controlnet_family
 
     @property
     def source(self) -> str:
@@ -131,6 +139,14 @@ NOOB_NEG = (
     "worst quality, old, early, low quality, lowres, signature, username, logo, "
     "bad hands, mutated hands, mammal, anthro, furry, ambiguous form, feral, semi-anthro"
 )
+
+# Shared by MOSS-Image and Kromoss (Kromoss's card: same text encoder and VAE),
+# so the second one costs only its own 5.4GB. Sizes from the Hugging Face tree
+# API, 2026-12-18. The w4a8 text encoder is the one the official template
+# loads; ComfyUI falls back to dequantising it on cards without a fast path.
+MOSS_TEXT_ENCODER = ModelFile("Comfy-Org/MOSS-Image", "text_encoders/qwen3.5_9b_w4a8_gptq.safetensors",
+                              "text_encoders", 7343591088)
+MOSS_VAE = ModelFile("Comfy-Org/MOSS-Image", "vae/flux2-vae_small.safetensors", "vae", 249521340)
 
 IMAGE_MODELS: list[ImageModel] = [
     ImageModel(
@@ -408,17 +424,80 @@ IMAGE_MODELS: list[ImageModel] = [
         ),
         loader="unet", clip_type="stable_diffusion",
         latent_node="EmptyLatentImage",
+        controlnet_family="anima",
         vram_gb=8,
         steps=30, cfg=4.0, sampler="euler", scheduler="simple",
         tag_style="danbooru",
+        # The model card: "Prefix artist with @ ... The effect will be very
+        # weak if you don't." Spaces, not underscores (prompt_tag does both).
+        artist_form="@{tag}",
         # The template's own negative, verbatim.
         negative="worst quality, low quality, score_1, score_2, score_3, blurry, jpeg artifacts, sepia",
-        prompt_style="標籤或自然句子都可以；官方範例是一段英文描述。",
+        prompt_style=("標籤或自然句子都可以。標籤用小寫、空格代替底線；畫師前面一定要加 @（例如 `@wanke`），"
+                      "不加效果很弱。權重要比 SDXL 開得重，例如 `(chibi:2)`。"),
         sizes=SDXL_SIZES,
+        nsfw_note=("原生支援：訓練時有分級標籤 `safe`、`sensitive`、`nsfw`、`explicit`，"
+                   "寫在提詞最前面就能指定。官方建議的開頭有 `safe`，這裡沒有自動加。"),
         note=("官方另有一支 turbo LoRA（anima-turbo-lora-v0.2，8 步、CFG 1），"
-              "可以在 LoRA 分頁下載後勾起來用。"),
+              "可以在 LoRA 分頁下載後勾起來用。構圖參考圖用 Anima 專用的 ControlNet-LLLite"
+              "（線稿、萬用、深度、姿勢、塗鴉），在「模型」分頁下載。"),
         licence_note="circlestone-labs 非商用授權：只能個人／非商業使用。",
         checked="2026-11-13",
+    ),
+    # MOSS-Image (OpenMOSS, Apache-2.0) and Kromoss, its full community
+    # fine-tune by the author of Chroma. Graph and defaults from the official
+    # templates image_moss_image_t2i.json / image_moss_image_base_t2i.json
+    # (comfyui-workflow-templates 0.11.139), checked against a real ComfyUI
+    # 0.49.2 on 2026-12-18. The templates' optional prompt upsampler and
+    # skip-layer guidance are off here (the second is off there by default too).
+    ImageModel(
+        id="moss-image",
+        label="MOSS-Image — 寫實和動漫都行，圖上的中英文字排得好（5B，Apache-2.0）",
+        file=ModelFile("Comfy-Org/MOSS-Image", "diffusion_models/moss_image_sft_int8_convrot.safetensors",
+                       "diffusion_models", 5413698958),
+        extra_files=(MOSS_TEXT_ENCODER, MOSS_VAE),
+        loader="unet", clip_type="moss_image",
+        latent_node="EmptyFlux2LatentImage",
+        vram_gb=10,
+        steps=25, cfg=2.5, sampler="er_sde", scheduler="simple",
+        tag_style="natural",
+        # The template's documented negative, minus its leading `nsfw`: this
+        # app has no content filter, and silently negating a request is worse
+        # than a plain default (same reasoning as NOOB_NEG).
+        negative="worst quality, bad anatomy, watermark, jpeg artifact",
+        prompt_style=("完整的句子，英文最好（官方說訓練資料以英文為主），中文也可以；"
+                      "也吃標籤。要畫在圖上的字用引號寫出來，換行用 \\n。"),
+        sizes=SDXL_SIZES,
+        nsfw_note=("官方建議的負面提詞裡有 `nsfw`，這裡拿掉了。模型卡沒有寫內容限制；"
+                   "CivitAI 上它最新的 LoRA 約六成帶成人內容。"),
+        note=("約 13GB：主模型 5.4GB（int8）＋文字編碼器 7.3GB＋VAE。10GB 卡會把文字編碼器移到記憶體，"
+              "算提詞那一下比較慢，生圖本身跑得動。官方範本裡的「提詞擴寫」沒有放進來。"),
+        licence_note="Apache-2.0，可商用。",
+        checked="2026-12-18",
+    ),
+    ImageModel(
+        id="kromoss",
+        label="Kromoss — MOSS-Image 的社群全量微調（Chroma 作者），可配 8 步加速 LoRA",
+        file=ModelFile("lodestones/Kromoss", "diffusion_models/kromoss_int8_convrot_OPD-priming.safetensors",
+                       "diffusion_models", 5413698958),
+        extra_files=(MOSS_TEXT_ENCODER, MOSS_VAE),
+        loader="unet", clip_type="moss_image",
+        latent_node="EmptyFlux2LatentImage",
+        vram_gb=10,
+        # Kromoss is a MOSS-Image-Base fine-tune and a drop-in for it, so the
+        # Base template's settings apply.
+        steps=25, cfg=2.5, sampler="er_sde", scheduler="simple",
+        tag_style="natural",
+        negative="worst quality, bad anatomy, watermark, jpeg artifact",
+        prompt_style="跟 MOSS-Image 一樣：完整的句子，英文最好，也吃標籤。",
+        sizes=SDXL_SIZES,
+        nsfw_note="模型卡沒有寫內容限制。它的作者的上一個模型 Chroma，是社群最常拿來畫成人內容的底模之一。",
+        note=("文字編碼器和 VAE 跟 MOSS-Image 共用，兩個都裝只多 5.4GB。"
+              "作者附了 8 步加速 LoRA：在 LoRA 分頁貼 https://huggingface.co/lodestones/Kromoss ，"
+              "選 experimental/opd-priming-8-steps-dmd-lora_cfg-static_46000.safetensors，"
+              "用的時候步數 8、CFG 1、取樣器 euler、排程 simple。"),
+        licence_note="Apache-2.0，可商用。",
+        checked="2026-12-18",
     ),
     # Qwen-Image 2.1 Edit: change a picture by instruction, with the picture
     # itself as the reference - the most used template in ComfyUI's index
@@ -513,6 +592,10 @@ CIVITAI_BASES = {
     # The newer families, by the names CivitAI's API used on 2026-11-13.
     "z-image-turbo": ("ZImageTurbo",),
     "anima": ("Anima",),
+    # Kromoss is a MOSS-Image fine-tune; CivitAI files both under one name
+    # (as its API spelled it on 2026-12-18).
+    "moss-image": ("MOSS Image",),
+    "kromoss": ("MOSS Image",),
     # CivitAI files Qwen-Image LoRAs, edit ones included, under one base name.
     "qwen-image-edit": ("Qwen",),
 }
@@ -737,6 +820,37 @@ class _ControlNet:
         return [applied, 0], [applied, 1]
 
 
+def _anima_lllite(add, supported, settings: "ImageSettings", model_link: list, image_name: str,
+                  width: int, height: int) -> list:
+    """Anima's ControlNet-LLLite: a patch on the model, guided by one picture.
+
+    Nodes and order from the official image_anima_lllite_* templates: the
+    hint is fitted to the canvas, and for line work it is Canny edges turned
+    black-on-white with ImageInvert, as kohya's conditioning images are.
+    """
+    s = settings
+    if not (supported("ModelPatchLoader") and supported("AnimaLLLiteApply")):
+        raise ValueError("這個 ComfyUI 太舊，沒有 Anima 的 ControlNet-LLLite 節點。更新 ComfyUI（0.49 以上）。")
+    patch = add("ModelPatchLoader", {"name": s.controlnet}, "ControlNet-LLLite")
+    loaded = add("LoadImage", {"image": image_name}, "Control source")
+    hint: list = [add("ImageScale", {"image": [loaded, 0], "upscale_method": "lanczos",
+                                     "width": width, "height": height, "crop": "center"},
+                      "Fit control"), 0]
+    if s.controlnet_preprocess == "canny" and supported("Canny") and supported("ImageInvert"):
+        low = max(0.01, min(s.controlnet_low, 0.99))
+        high = max(low + 0.01, min(s.controlnet_high, 0.99))
+        edges = add("Canny", {"image": hint, "low_threshold": round(low, 2),
+                              "high_threshold": round(high, 2)}, "Edges")
+        hint = [add("ImageInvert", {"image": [edges, 0]}, "Lines on white"), 0]
+    applied = add("AnimaLLLiteApply", {
+        "model": model_link, "model_patch": [patch, 0], "image": hint,
+        "strength": round(max(0.0, min(s.controlnet_strength, 2.0)), 2),
+        "start_percent": round(max(0.0, min(s.controlnet_start, 1.0)), 3),
+        "end_percent": round(max(0.0, min(s.controlnet_end, 1.0)), 3),
+    }, "Apply ControlNet-LLLite")
+    return [applied, 0]
+
+
 def defaults_for(model: ImageModel) -> ImageSettings:
     return ImageSettings(
         steps=model.steps, cfg=model.cfg, sampler=model.sampler,
@@ -954,6 +1068,20 @@ def build(
         ckpt = add("CheckpointLoaderSimple", {"ckpt_name": model.file.name}, "Checkpoint")
         model_link, clip_link, vae_link = [ckpt, 0], [ckpt, 1], [ckpt, 2]
 
+    wanted = controlnets.family_of(settings.controlnet) if settings.controlnet else ""
+    if control_image and not unet_family and wanted and wanted != "sdxl":
+        raise ValueError(f"{settings.controlnet} 是 Anima 專用的 ControlNet-LLLite，SDXL 系底模用不了。")
+    if control_image and unet_family:
+        if not model.controlnet_family:
+            raise ValueError(f"{model.label} 沒有對應的 ControlNet。拿掉構圖參考圖，或換一個底模。")
+        if wanted != model.controlnet_family:
+            raise ValueError(f"{settings.controlnet or '（沒選）'} 不是 {model.label.split('—')[0].strip()} "
+                             "用的 ControlNet，請在「構圖參考」選它專用的那幾支。")
+        # A model patch, not a conditioning: straight after the loader and
+        # before any LoRA, the order of the official image_anima_lllite_*
+        # templates. One hint drives the whole batch.
+        model_link = _anima_lllite(add, supported, settings, model_link, control_image, width, height)
+
     # LoRAs affect both the model and the text encoder, so LoraLoader (not the
     # model-only variant used for video) is the right node here. The two
     # strengths are separate on purpose: style LoRAs often want a weaker CLIP
@@ -1040,14 +1168,11 @@ def build(
     if not forked:
         texts = texts[:1]
 
-    if control_image and unet_family:
-        raise ValueError(f"{model.label} 沒有對應的 ControlNet（這個 app 的 ControlNet 都是 SDXL 用的）。"
-                         "拿掉構圖參考圖，或換一個 SDXL 系的底模。")
     neg = (None if model.zero_negative
            else add("CLIPTextEncode", {"clip": clip_link, "text": negative}, "Negative"))
     control = (
         _ControlNet(add, supported, settings)
-        if control_image and _ControlNet.usable(settings, supported)
+        if control_image and not unet_family and _ControlNet.usable(settings, supported)
         else None
     )
 

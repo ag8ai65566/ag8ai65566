@@ -1247,7 +1247,7 @@ async def hf_download(payload: dict = Body(default={})) -> JSONResponse:
         path = str(item.get("path") or "")
         folder = str(item.get("folder") or "loras")
         if folder not in ("loras", "checkpoints", "vae", "text_encoders",
-                          "diffusion_models", "controlnet"):
+                          "diffusion_models", "controlnet", "model_patches"):
             raise HTTPException(400, f"不認識的資料夾：{folder}")
         try:
             url = hfhub.download_url(repo_id, revision, path)
@@ -1780,6 +1780,8 @@ async def image_models() -> JSONResponse:
                 # official template): the second has no ControlNet, no comic
                 # mode, and - when zero_negative - no use for a negative prompt.
                 "loader": model.loader,
+                # Which ControlNets fit ("sdxl", "anima", or "" for none).
+                "controlnet_family": model.control_family,
                 "zero_negative": model.zero_negative,
                 "licence_note": model.licence_note,
                 **state,
@@ -1912,9 +1914,11 @@ async def image_generate(payload: dict = Body(...)) -> JSONResponse:
         source_name = init_name
 
     control_name = ""
-    if settings.controlnet and model.loader != "checkpoint":
-        raise HTTPException(400, f"{model.label} 沒有對應的 ControlNet（這個 app 的 ControlNet "
-                                 "都是 SDXL 用的）。拿掉構圖參考，或換一個 SDXL 系的底模。")
+    if settings.controlnet and not model.control_family:
+        raise HTTPException(400, f"{model.label} 沒有對應的 ControlNet。拿掉構圖參考，或換一個底模。")
+    if settings.controlnet and controlnets.family_of(settings.controlnet) != model.control_family:
+        raise HTTPException(400, f"{settings.controlnet} 不是 {model.label.split('—')[0].strip()} 用的 ControlNet。"
+                                 "Anima 要選「Anima ControlNet-LLLite」那幾支，SDXL 系底模要選 SDXL 的。")
     if settings.controlnet:
         if settings.controlnet not in installed_controlnets():
             raise HTTPException(
@@ -2090,14 +2094,26 @@ async def list_upscalers() -> JSONResponse:
     )
 
 
-def installed_controlnets() -> list[str]:
+def installed_controlnets(family: str = "") -> list[str]:
+    """ControlNet files on disk, optionally only those for one family.
+
+    SDXL ControlNets live in models/controlnet (anything there counts - a file
+    the user dropped in is SDXL by assumption). Anima's ControlNet-LLLite are
+    model patches in models/model_patches, a folder other patches share, so
+    only the ones in the catalogue are listed from there.
+    """
+    names: list[str] = []
     folder = config.MODELS_DIR / "controlnet"
-    if not folder.is_dir():
-        return []
-    return sorted(
-        p.name for p in folder.iterdir()
-        if p.is_file() and p.suffix.lower() in (".pth", ".safetensors", ".ckpt")
-    )
+    if folder.is_dir():
+        names += [p.name for p in folder.iterdir()
+                  if p.is_file() and p.suffix.lower() in (".pth", ".safetensors", ".ckpt")]
+    patches = config.MODELS_DIR / "model_patches"
+    known = {c.name for c in controlnets.CONTROLNETS if c.family != "sdxl"}
+    if patches.is_dir():
+        names += [p.name for p in patches.iterdir() if p.is_file() and p.name in known]
+    if family:
+        names = [n for n in names if controlnets.family_of(n) == family]
+    return sorted(set(names))
 
 
 @app.get("/api/controlnets")
@@ -2107,7 +2123,7 @@ async def list_controlnets() -> JSONResponse:
         {
             "id": c.id, "label": c.label, "name": c.name, "best_for": c.best_for,
             "size": c.size, "installed": c.name in here, "union": c.union,
-            "union_type": c.union_type,
+            "union_type": c.union_type, "family": c.family,
         }
         for c in controlnets.CONTROLNETS
     ]
@@ -2115,7 +2131,7 @@ async def list_controlnets() -> JSONResponse:
     # know whether it is a union model, so it is offered as a plain one.
     out += [
         {"id": "", "label": name, "name": name, "best_for": "你自己放進去的",
-         "size": 0, "installed": True, "union": False, "union_type": ""}
+         "size": 0, "installed": True, "union": False, "union_type": "", "family": "sdxl"}
         for name in sorted(here - {c.name for c in controlnets.CONTROLNETS})
     ]
     return JSONResponse(
@@ -5220,7 +5236,7 @@ async def artistlab_start(payload: dict = Body(default={})) -> JSONResponse:
         raise HTTPException(400, "先在圖片分頁選一個底模")
     if not model.artist_form:
         raise HTTPException(400, f"{model.label.split('—')[0].strip()} 不吃畫師標籤"
-                                 "（訓練時沒有畫師名）。換成 NoobAI 或 Illustrious。")
+                                 "（訓練時沒有畫師名）。換成 NoobAI、Illustrious 或 Anima。")
     if not (image_status(model)["installed"] or on_cloud()):
         raise HTTPException(400, f"{model.label} 還沒下載。到「模型」分頁下載，或切到雲端 GPU。")
     names = payload.get("artists")
@@ -5474,7 +5490,7 @@ async def comic_layouts() -> JSONResponse:
             # So the requirements are stated before the upload, not after.
             "restage_ready": {
                 "tagger": bool(tags.installed(config.MODELS_DIR)),
-                "controlnet": bool(installed_controlnets()),
+                "controlnet": bool(installed_controlnets("sdxl")),
             },
         }
     )
@@ -5531,7 +5547,7 @@ async def comic_restage(
         "tagger_error": "",
         "outfit_from": "page" if outfit_from == "page" else "character",
         "controls": [],
-        "controlnets": installed_controlnets(),
+        "controlnets": installed_controlnets("sdxl"),
     }
     if not found.boxes:
         result["tagger_error"] = found.note
@@ -5795,6 +5811,8 @@ async def comic_generate(payload: dict = Body(...)) -> JSONResponse:
     # that is not a crop this server wrote is dropped rather than refused: a
     # stale reference should cost that panel its guide, not the whole page.
     controls: list[str] = []
+    if settings.controlnet and controlnets.family_of(settings.controlnet) != "sdxl":
+        raise HTTPException(400, "漫畫頁只能用 SDXL 的 ControlNet（Anima 的 ControlNet-LLLite 目前只在單張生圖用）。")
     if settings.controlnet:
         if settings.controlnet not in installed_controlnets():
             raise HTTPException(

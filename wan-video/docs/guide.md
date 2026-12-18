@@ -104,9 +104,11 @@ SDXL 系的底模大約 7GB，**10GB 跑得很順**：
 | 動漫，想用大量成人 LoRA | **Illustrious XL** |
 | 寫實成人 | **LUSTIFY! ZENITH v9**（另外有 Big Lust、CyberRealistic Pony） |
 | 一般寫實（穿衣服的鏡頭） | epiCRealism XL、Juggernaut XL |
-| 動漫、小模型 | Anima（5.6GB，非商用授權） |
+| 動漫、小模型 | Anima（5.6GB，非商用授權；有自己的 ControlNet） |
+| 寫實或動漫都要、圖上要有字 | MOSS-Image（13GB，Apache-2.0）；社群微調版 Kromoss |
 
 Z-Image Turbo（約 21GB）和 Qwen-Image Edit（約 17GB）在 10GB 上會很慢，建議用雲端。
+MOSS-Image／Kromoss 在 10GB 上跑得動，但它的文字編碼器 7GB，會先放在記憶體，每次換提詞要多等一下。
 
 ### 2.3 硬碟
 
@@ -329,8 +331,15 @@ LoRA 強度先從 0.7～1.0 試；疊太多支會互相打架，一次加一支�
 | Illustrious | danbooru 標籤（`1girl, long hair, sitting`），句子效果差 |
 | Pony 系 | 開頭要有 `score_9, score_8_up, score_7_up`（app 會自動加） |
 | 寫實底模（LUSTIFY、Juggernaut…） | **英文句子**描述場景和光線。`1girl`、`cowboy shot` 這種標籤它們看不懂 |
+| Anima | 標籤或句子都行，標籤用小寫、空格代替底線。**畫師前面加 `@`**（`@畫師名`），不加效果很弱。分級寫在最前面：`safe`／`sensitive`／`nsfw`／`explicit` |
+| MOSS-Image、Kromoss | 完整的英文句子最好（中文也行，也吃標籤）。要畫在圖上的字用引號寫出來 |
 
 CLIP skip、sampler 這些 app 已經照每個底模的建議設好，不想調就不用碰。
+
+**構圖參考（ControlNet）**：SDXL 系用 SDXL 的 ControlNet；**Anima 用它自己的 ControlNet-LLLite**
+（「模型」分頁下載，不知道選哪個就選「萬用 v2」）。選單只會列出跟目前底模合得來的那幾支。
+「萬用 v2」的「參考圖怎麼處理」選「邊緣偵測」（官方範本就是這樣）；深度圖、姿勢骨架圖選「原圖直接用」。
+線稿、塗鴉那兩支沒有官方範本，該選哪個沒核對過，兩種都試試看。
 
 **加重語法**：`(詞:1.3)` 加重、`(詞:0.7)` 減弱。游標停在一個詞上按 **Ctrl+↑／↓** 會自動調。
 NovelAI 的 `{{詞}}`、`[詞]`、`1.3::詞::` 在這裡**沒有效果**；從 NovelAI 圖片讀進來的提詞會自動轉換（第 10 節）。

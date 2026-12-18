@@ -1,8 +1,8 @@
 """A stand-in ComfyUI server for testing without a GPU.
 
-The node schemas in schema_core.json were dumped from a real ComfyUI 0.33.0
-/object_info, so the validator here exercises exactly the shapes the real
-server enforces. Only the file-listing combos are substituted, since those
+The node schemas in schema_core.json were dumped from a real ComfyUI 0.49.2
+/object_info (2026-12-18), so the validator here exercises exactly the shapes
+the real server enforces. Only the file-listing combos are substituted, since those
 depend on what is on disk.
 
 Regenerate the fixture against a running ComfyUI with:
@@ -43,10 +43,14 @@ FILE_INPUTS = {
     ("VAEDecodeAudio", "__none__"): (),
     ("UpscaleModelLoader", "model_name"): ("upscale_models",),
     ("FrameInterpolationModelLoader", "model_name"): ("frame_interpolation",),
+    ("ControlNetLoader", "control_net_name"): ("controlnet",),
+    # Anima's ControlNet-LLLite are model patches with a folder of their own.
+    ("ModelPatchLoader", "name"): ("model_patches",),
 }
 
 EXTRA_LORAS = ["spicy_style.safetensors", "my_style.safetensors"]
 # Post-processing models are not in any ModelDef, so they are listed directly.
+import controlnets  # noqa: E402
 import upscalers  # noqa: E402
 
 
@@ -64,6 +68,7 @@ def installed_names(folders: tuple[str, ...], only: set[str] | None) -> list[str
     names.update(f.name for m in images.IMAGE_MODELS for f in m.all_files
                  if f.folder in folders)
     names.update(f.name for f in images.IPADAPTER_FILES if f.folder in folders)
+    names.update(c.file.name for c in controlnets.CONTROLNETS if c.file.folder in folders)
     for model in registry.MODELS:
         if only is not None and model.id not in only:
             continue

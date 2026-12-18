@@ -2875,16 +2875,41 @@ async function refreshControlnets() {
     CN.help = d.help || {}; CN.note = d.note || '';
     CN.all = d.controlnets || [];
   } catch { return; }
-  fillKeeping('#icn',
-    [['', '關閉（自由發揮）'], ...CN.list.map((c) => [c.name, c.label])], '');
-  renderControlHelp();
+  fillControlnetPicker();
   renderControlnetModels();
+}
+
+// Which ControlNets a model takes: SDXL checkpoints the SDXL ones, Anima its
+// own ControlNet-LLLite, the other families none ('').
+function cnFamily(m) {
+  if (!m) return 'sdxl';
+  if (m.controlnet_family !== undefined) return m.controlnet_family || '';
+  return (m.loader || 'checkpoint') === 'checkpoint' ? 'sdxl' : '';
+}
+function cnFor(family) { return CN.list.filter((c) => (c.family || 'sdxl') === family); }
+
+// The picker offers only what fits the chosen model, so a mismatch cannot be
+// picked in the first place (the server refuses one all the same).
+function fillControlnetPicker() {
+  const cn = $('#icn');
+  if (!cn) return;
+  const fam = cnFamily(IMG.chosen);
+  fillKeeping('#icn', [['', '關閉（自由發揮）'], ...cnFor(fam).map((c) => [c.name, c.label])], '');
+  cn.disabled = !fam;
+  cn.title = fam ? '' : '這個底模沒有對應的 ControlNet';
+  renderControlHelp();
 }
 
 function renderControlHelp() {
   const on = !!$('#icn').value;
   $('#icnrow2').classList.toggle('hidden', !on);
-  $('#icnhelp').innerHTML = !CN.list.length
+  const fam = cnFamily(IMG.chosen);
+  $('#icnhelp').innerHTML = !fam
+    ? '這個底模沒有對應的 ControlNet。要用構圖參考圖，換成 SDXL 系（NoobAI、Illustrious…）或 Anima。'
+    : !cnFor(fam).length && fam === 'anima'
+    ? '還沒下載 Anima 用的 ControlNet-LLLite。到「模型」分頁的 ControlNet 區下載一支'
+      + '（不知道選哪個就選「萬用 v2」），就能照一張圖的構圖或線稿畫。'
+    : !cnFor(fam).length
     ? `還沒下載 ControlNet 模型。${esc(CN.note)}到「模型」分頁下載一個，`
       + `「漫畫分鏡克隆」就能連原稿的鏡頭角度一起複製，而不只是換幾個字。`
     : [CN.help.controlnet, on ? CN.help.strength : '', on ? CN.help.end : '']
@@ -2899,6 +2924,7 @@ function renderControlnetModels() {
     <div class="m ${c.installed ? 'installed' : ''}">
       <div class="top">
         <span class="name">${esc(c.label)}</span>
+        <span class="tag">${c.family === 'anima' ? 'Anima 專用' : 'SDXL 系'}</span>
         ${c.installed ? '<span class="tag done">已安裝</span>' : '<span class="tag">未下載</span>'}
         ${c.size ? `<span class="s">${gb(c.size)}</span>` : ''}
         ${c.installed || !c.id ? '' : `<button class="go" data-cn="${esc(c.id)}">下載 ${gb(c.size)}</button>`}
@@ -3287,15 +3313,27 @@ $('#iipafile').onchange = async () => {
 function controlPayload() {
   const name = $('#icn') ? $('#icn').value : '';
   if (!name) return { controlnet: '' };
+  const anima = (CN.list.find((c) => c.name === name) || {}).family === 'anima';
+  const low = +$('#icnlow').value || (anima ? 0.17 : 0.4);
   return {
     controlnet: name,
     controlnet_strength: +$('#icnstr').value || 0.75,
     controlnet_end: +$('#icnend').value || 0.75,
     controlnet_start: 0,
     controlnet_preprocess: $('#icnpre').value,
-    controlnet_low: +$('#icnlow').value || 0.4,
-    controlnet_high: Math.min(0.98, (+$('#icnlow').value || 0.4) + 0.4),
+    controlnet_low: low,
+    // The official Anima LLLite templates pair 0.17 with 0.45.
+    controlnet_high: Math.min(0.98, low + (anima ? 0.28 : 0.4)),
   };
+}
+
+// Picking a ControlNet sets the edge threshold its templates use, unless the
+// user has set one: Anima's LLLite 0.17, the SDXL ones 0.4.
+function controlDefaults() {
+  const c = CN.list.find((x) => x.name === $('#icn').value);
+  const low = $('#icnlow');
+  if (!c || !low || low.dataset.touched) return;
+  low.value = c.family === 'anima' ? 0.17 : 0.4;
 }
 
 function renderEmbeddings() {
@@ -4591,10 +4629,14 @@ function applyRestage(page) {
   CN.controls = (d.controls || []).slice(0, L.count);
   let extra = '';
   const lock = $('#crslock') && $('#crslock').checked && CN.controls.some(Boolean);
-  if (lock && CN.list.length) {
-    if (!$('#icn').value) $('#icn').value = CN.list[0].name;
+  // Pages are drawn with SDXL checkpoints only, so only SDXL ControlNets count.
+  const sdxlCn = cnFamily(IMG.chosen) === 'sdxl' ? cnFor('sdxl') : [];
+  if (lock && sdxlCn.length) {
+    if (!$('#icn').value) $('#icn').value = sdxlCn[0].name;
     renderControlHelp();
     extra = '　構圖鎖定已開，每一格會照著原稿的鏡頭畫。';
+  } else if (lock && cnFamily(IMG.chosen) !== 'sdxl') {
+    extra = '　（漫畫頁要用 SDXL 系的底模畫，構圖鎖定也只認 SDXL 的 ControlNet。先換底模。）';
   } else if (lock) {
     extra = '　（還沒有 ControlNet 模型，這次只會照分鏡和提詞畫。）';
   } else {
@@ -4606,7 +4648,7 @@ function applyRestage(page) {
   // prompt is empty and no ControlNet is armed is the message that made the
   // result look like a bug instead of a missing download.
   const wrote = d.panels.filter((x) => x && x.prompt).length;
-  const armed = lock && CN.list.length && CN.controls.some(Boolean);
+  const armed = lock && sdxlCn.length && CN.controls.some(Boolean);
   let verdict;
   if (!wrote && !armed) {
     verdict = `⚠ 分鏡的格子帶進來了（${L.count} 格），但**內容和構圖都沒有** ——`
@@ -4663,7 +4705,8 @@ const DENOISE_WORDS = [
 function denoiseLabel(v) {
   return (DENOISE_WORDS.find(([t]) => v < t) || DENOISE_WORDS[DENOISE_WORDS.length - 1])[1];
 }
-$('#icn').onchange = () => { P.set('controlnet', $('#icn').value); renderControlHelp(); };
+$('#icn').onchange = () => { P.set('controlnet', $('#icn').value); controlDefaults(); renderControlHelp(); };
+$('#icnlow').addEventListener('input', () => { $('#icnlow').dataset.touched = '1'; });
 $('#icnstr').oninput = () => { $('#icnstrlabel').textContent = (+$('#icnstr').value).toFixed(2); };
 $('#icnend').oninput = () => { $('#icnendlabel').textContent = (+$('#icnend').value).toFixed(2); };
 $('#icnpick').onclick = () => $('#icnfile').click();
@@ -4784,12 +4827,9 @@ function onImageModelChange() {
     : '負面提詞 = 不想出現的東西。上面填的是這個底模的建議值。';
   if (typeof renderIpaHelp === 'function') renderIpaHelp();
   if (LAB.built) renderLabModel();
-  // The ControlNets this app ships are SDXL ones; the newer families have none.
-  const cn = $('#icn');
-  if (cn) {
-    if (m.loader && m.loader !== 'checkpoint') { cn.value = ''; cn.disabled = true; cn.title = '這個底模沒有對應的 ControlNet'; }
-    else { cn.disabled = false; cn.title = ''; }
-  }
+  // SDXL checkpoints take the SDXL ControlNets, Anima its own LLLite ones,
+  // the other families none: the picker is refilled for the new model.
+  fillControlnetPicker();
 
   const a = m.vram_advice || {};
   const box = $('#ivram');

@@ -8232,8 +8232,9 @@ async def test_new_image_families() -> None:
     The expected nodes and numbers below were read off
     Comfy-Org/workflow_templates (image_z_image_turbo.json,
     image_anima_base_v1.json, 2026-11-13). The same graphs were also checked
-    against a real ComfyUI 0.45.0 schema while writing this; here they are
-    checked against the fake, whose node schemas are dumps of a real one.
+    against a real ComfyUI 0.45.0 schema while writing this, and accepted by
+    a real 0.49.2's /prompt validation later; here they are checked against
+    the fake, whose node schemas are dumps of a real one (now 0.49.2).
     """
     import images
     import server
@@ -8294,6 +8295,229 @@ async def test_new_image_families() -> None:
         check(False, "comic mode refuses the newer families")
     except HTTPException as exc:
         check("SDXL" in str(exc.detail), "comic mode refuses the newer families, saying why")
+
+
+async def test_moss_and_anima_control() -> None:
+    """MOSS-Image / Kromoss, and Anima's ControlNet-LLLite (2026-12).
+
+    The expected nodes and numbers were read off the official templates in
+    comfyui-workflow-templates 0.11.139 (image_moss_image_t2i.json,
+    image_moss_image_base_t2i.json, image_anima_lllite_*.json). While writing
+    this, the same graphs were also queued on a real ComfyUI 0.49.2, whose
+    /object_info the fixture is a dump of.
+    """
+    import json as _json
+
+    import config
+    import controlnets
+    import hfhub
+    import images
+    import promptdoctor as pd
+    import server
+    from comfy_client import ComfyClient
+    from fastapi import HTTPException
+
+    section("MOSS-Image, Kromoss, Anima ControlNet-LLLite")
+    by = lambda g, c: [n for n in g.values() if n["class_type"] == c]  # noqa: E731
+    moss, kromoss, anima = images.get("moss-image"), images.get("kromoss"), images.get("anima")
+    sdxl = images.get("illustrious")
+    check(None not in (moss, kromoss, anima, sdxl), "MOSS-Image and Kromoss are catalogued")
+
+    graphs: dict[str, dict] = {}
+    for m in (moss, kromoss):
+        g = images.build(m, images.defaults_for(m), prompt="a cat reading a newspaper titled \"MOSS\"",
+                         negative=m.negative, seed=7, width=1024, height=1024)
+        graphs[m.id] = g
+        check(by(g, "UNETLoader")[0]["inputs"]["unet_name"] == m.file.name and not by(g, "CheckpointLoaderSimple"),
+              f"{m.id}: loads its own diffusion model ({m.file.name})")
+        check(by(g, "CLIPLoader")[0]["inputs"] == {"clip_name": "qwen3.5_9b_w4a8_gptq.safetensors",
+                                                   "type": "moss_image", "device": "default"},
+              "…the template's Qwen3.5 9B text encoder, as type moss_image")
+        check(by(g, "VAELoader")[0]["inputs"]["vae_name"] == "flux2-vae_small.safetensors",
+              "…the small Flux.2 VAE")
+        check(by(g, "EmptyFlux2LatentImage") and not by(g, "EmptyLatentImage"), "…on a Flux.2 latent")
+        ks = by(g, "KSampler")[0]["inputs"]
+        check((ks["steps"], ks["cfg"], ks["sampler_name"], ks["scheduler"]) == (25, 2.5, "er_sde", "simple"),
+              f"…25 steps, CFG 2.5, er_sde/simple ({ks['steps']}, {ks['cfg']}, {ks['sampler_name']})")
+        check(not by(g, "FreeU_V2") and not by(g, "CLIPSetLastLayer"), "…without the SDXL-only patches")
+        check("nsfw" not in m.negative.lower().split(", "),
+              "…and the template's `nsfw` is not in the default negative (no hidden content filter)")
+    check(moss.extra_files == kromoss.extra_files,
+          "the two share one text encoder and VAE, so the second costs only its own 5.4GB")
+    check(images.CIVITAI_BASES["moss-image"] == images.CIVITAI_BASES["kromoss"] == ("MOSS Image",),
+          "LoRA search knows CivitAI's base-model name for both")
+    check(not moss.controlnet_family and moss.control_family == "", "MOSS-Image has no ControlNet here")
+
+    # -- Anima + ControlNet-LLLite ------------------------------------------
+    anyc, depth, union = controlnets.get("anima-any"), controlnets.get("anima-depth"), controlnets.get("union-promax")
+    check(anyc is not None and depth is not None, "the Anima ControlNet-LLLite are catalogued")
+    lllite = [c for c in controlnets.CONTROLNETS if c.family == "anima"]
+    check(len(lllite) == 5 and all(c.file.folder == "model_patches" and c.file.repo == "Comfy-Org/Anima-LLLite"
+                                   for c in lllite),
+          "…all five, from Comfy-Org's repack, into models/model_patches where ModelPatchLoader reads")
+    check(anima.control_family == "anima" and sdxl.control_family == "sdxl"
+          and images.get("z-image-turbo").control_family == "",
+          "each family names its own ControlNets: SDXL, Anima, or none")
+    check(controlnets.family_of(anyc.name) == "anima" and controlnets.family_of("someone_elses.safetensors") == "sdxl",
+          "a file the user dropped into models/controlnet counts as an SDXL one")
+
+    def with_control(m, name, **kw):
+        s = images.defaults_for(m)
+        s.controlnet = name
+        for key, value in kw.items():
+            setattr(s, key, value)
+        return s
+
+    s = with_control(anima, anyc.name, controlnet_strength=0.9, controlnet_end=0.8,
+                     controlnet_preprocess="canny", controlnet_low=0.17, controlnet_high=0.45,
+                     loras=[("my_style.safetensors", 0.8, 0.8)])
+    ag = images.build(anima, s, prompt="1girl, @wanke", negative=anima.negative, seed=3,
+                      width=832, height=1216, control_image="ref.png")
+    graphs["anima+lllite"] = ag
+    patch = by(ag, "ModelPatchLoader")
+    applied = by(ag, "AnimaLLLiteApply")
+    check(len(patch) == 1 and patch[0]["inputs"]["name"] == anyc.name and len(applied) == 1,
+          "Anima + a reference: one ModelPatchLoader and one AnimaLLLiteApply")
+    app_in = applied[0]["inputs"]
+    check(ag[app_in["model"][0]]["class_type"] == "UNETLoader",
+          "…patched straight onto the loaded model, as the official templates do")
+    lora_nodes = by(ag, "LoraLoader")
+    check(len(lora_nodes) == 1 and ag[lora_nodes[0]["inputs"]["model"][0]]["class_type"] == "AnimaLLLiteApply",
+          "…and a LoRA goes on top of the patched model, not underneath it")
+    check((app_in["strength"], app_in["start_percent"], app_in["end_percent"]) == (0.9, 0.0, 0.8),
+          f"…with the strength and end the user set ({app_in['strength']}, {app_in['end_percent']})")
+    hint = ag[app_in["image"][0]]
+    check(hint["class_type"] == "ImageInvert" and ag[hint["inputs"]["image"][0]]["class_type"] == "Canny",
+          "…fed black-on-white lines: Canny, then ImageInvert, like the template")
+    canny = by(ag, "Canny")[0]["inputs"]
+    check((canny["low_threshold"], canny["high_threshold"]) == (0.17, 0.45), "…at the template's thresholds")
+    fit = ag[canny["image"][0]]
+    check(fit["class_type"] == "ImageScale" and (fit["inputs"]["width"], fit["inputs"]["height"]) == (832, 1216),
+          "…after the reference is fitted to the canvas")
+    ks = by(ag, "KSampler")[0]["inputs"]
+    seen, link = [], ks["model"]
+    while link:
+        node = ag[link[0]]
+        seen.append(node["class_type"])
+        link = node["inputs"].get("model")
+    check("AnimaLLLiteApply" in seen, f"…and the sampler's model really passes through it ({' <- '.join(seen)})")
+    check(not by(ag, "ControlNetLoader") and not by(ag, "ControlNetApplyAdvanced"),
+          "no SDXL ControlNet nodes in an Anima graph")
+
+    raw = images.build(anima, with_control(anima, depth.name, controlnet_preprocess="none"), prompt="1girl",
+                       negative="", seed=3, width=832, height=1216, control_image="depth.png")
+    graphs["anima+depth"] = raw
+    check(not by(raw, "Canny") and not by(raw, "ImageInvert")
+          and raw[by(raw, "AnimaLLLiteApply")[0]["inputs"]["image"][0]]["class_type"] == "ImageScale",
+          "a depth map is handed over as it is (preprocess: none)")
+    big = images.build(anima, with_control(anima, anyc.name, controlnet_strength=9.0), prompt="1girl",
+                       negative="", seed=3, width=832, height=1216, control_image="ref.png")
+    check(by(big, "AnimaLLLiteApply")[0]["inputs"]["strength"] == 2.0, "an absurd strength is capped at 2")
+
+    # Mismatches are refused by the builder, before ComfyUI would fail on them.
+    for model, name, why in ((anima, union.name, "an SDXL ControlNet on Anima"),
+                             (sdxl, anyc.name, "an Anima LLLite on an SDXL checkpoint"),
+                             (moss, anyc.name, "any ControlNet on MOSS-Image")):
+        try:
+            images.build(model, with_control(model, name), prompt="x", negative="", seed=1,
+                         width=1024, height=1024, control_image="ref.png")
+            check(False, f"{why} is refused")
+        except ValueError as exc:
+            check("ControlNet" in str(exc), f"{why} is refused, saying why ({str(exc)[:30]})")
+
+    fake = FakeComfy()
+    runner, url = await start(fake.app())
+    try:
+        client = ComfyClient(url)
+        for name, graph in graphs.items():
+            problems = await client.validate(graph)
+            check(not problems, f"{name} validates against the 0.49.2 schema ({problems[:1]})")
+        old = FakeComfy()
+        old_runner, old_url = await start(old.app())
+        try:
+            nodes = await ComfyClient(old_url).node_classes()
+            try:
+                images.build(anima, with_control(anima, anyc.name), prompt="x", negative="", seed=1,
+                             width=1024, height=1024, control_image="ref.png",
+                             available_nodes=nodes - {"AnimaLLLiteApply"})
+                check(False, "an old ComfyUI without the LLLite node is told to update")
+            except ValueError as exc:
+                check("更新 ComfyUI" in str(exc), "an old ComfyUI without the LLLite node is told to update")
+        finally:
+            await old_runner.cleanup()
+    finally:
+        await runner.cleanup()
+
+    # -- the server ------------------------------------------------------------
+    real_status, real_dir = server.image_status, config.MODELS_DIR
+    server.image_status = lambda m: {"installed": True, "missing": []}
+    tmp_models = TMP / "cn-families"
+    try:
+        for model_id, name, why in (("anima", union.name, "an SDXL ControlNet for Anima"),
+                                    ("illustrious", anyc.name, "an Anima LLLite for an SDXL checkpoint"),
+                                    ("moss-image", anyc.name, "any ControlNet for MOSS-Image")):
+            try:
+                await server.image_generate({"model": model_id, "prompt": "1girl", "controlnet": name})
+                check(False, f"the API refuses {why}")
+            except HTTPException as exc:
+                check(exc.status_code == 400 and "ControlNet" in exc.detail,
+                      f"the API refuses {why} ({exc.detail[:26]})")
+        try:
+            import comics
+            await server.comic_generate({"model": "illustrious", "layout": comics.LAYOUTS[0].id,
+                                         "panels": ["a"] * comics.LAYOUTS[0].count, "controlnet": anyc.name})
+            check(False, "a comic page refuses Anima's LLLite")
+        except HTTPException as exc:
+            check(exc.status_code == 400 and "LLLite" in exc.detail,
+                  f"a comic page refuses Anima's LLLite ({exc.detail[:24]})")
+
+        config.MODELS_DIR = tmp_models
+        for folder, name in (("controlnet", "my_own_sdxl.safetensors"), ("model_patches", anyc.name),
+                             ("model_patches", "some_other_patch.safetensors")):
+            (tmp_models / folder).mkdir(parents=True, exist_ok=True)
+            (tmp_models / folder / name).write_bytes(b"x")
+        listed = server.installed_controlnets()
+        check(anyc.name in listed and "my_own_sdxl.safetensors" in listed
+              and "some_other_patch.safetensors" not in listed,
+              f"installed ControlNets: models/controlnet, plus the catalogue's own model patches only ({listed})")
+        check(server.installed_controlnets("anima") == [anyc.name]
+              and server.installed_controlnets("sdxl") == ["my_own_sdxl.safetensors"],
+              "…and they can be asked for by family")
+        api = _json.loads((await server.list_controlnets()).body)["controlnets"]
+        fam = {c["name"]: c["family"] for c in api}
+        check(fam.get(anyc.name) == "anima" and fam.get(union.name) == "sdxl"
+              and fam.get("my_own_sdxl.safetensors") == "sdxl",
+              "/api/controlnets says which family each one is for")
+        models_api = _json.loads((await server.image_models()).body)
+        rows = {m["id"]: m for m in (models_api.get("models") or models_api)}
+        check(rows["anima"]["controlnet_family"] == "anima" and rows["illustrious"]["controlnet_family"] == "sdxl"
+              and rows["moss-image"]["controlnet_family"] == "",
+              "/api/image/models tells the page which ControlNets fit each model")
+    finally:
+        server.image_status, config.MODELS_DIR = real_status, real_dir
+        import shutil
+        shutil.rmtree(tmp_models, ignore_errors=True)
+
+    check(hfhub.HubFile(path="model_patches/anima-lllite-pose-1.safetensors", size=23310040).folder_hint
+          == "model_patches", "the Hugging Face browser files an LLLite under model_patches")
+
+    # -- Anima's artist spelling ---------------------------------------------
+    check(anima.artist_form == "@{tag}", "Anima spells artists `@name`, as its model card says to")
+    check(not [x for x in pd.check("1girl, @wanke", model_id="anima", width=832, height=1216)
+               if x.id in ("artist-form", "artist-ignored")],
+          "…so `@wanke` is right on Anima")
+    check("artist-form" in [x.id for x in pd.check("1girl, artist:wanke", model_id="anima",
+                                                   width=832, height=1216)],
+          "…`artist:wanke` there is pointed at the @ spelling")
+    check("artist-form" in [x.id for x in pd.check("1girl, @wlop", model_id="noobai",
+                                                   width=832, height=1216)],
+          "…and an @ name on NoobAI is pointed back at `artist:`")
+
+    page = (ROOT / "app" / "static" / "index.html").read_text(encoding="utf-8")
+    check("function fillControlnetPicker" in page and "cnFor(fam)" in page,
+          "the page lists only the ControlNets that fit the chosen model")
+    check("cnFor('sdxl')" in page[page.index("const lock = $('#crslock')"):],
+          "…and a comic's composition lock only ever arms an SDXL one")
 
 
 async def test_approach() -> None:
@@ -8566,7 +8790,8 @@ async def test_qwen_edit() -> None:
 
     The graph shape is the template's core path (its prompt enhancer is off by
     default and left out). The same graphs were accepted by a real ComfyUI
-    0.45.0's own /prompt validation while this was written - including the
+    0.45.0's own /prompt validation while this was written (and by 0.49.2
+    later) - including the
     dotted `images.image_1` input names of its autogrow picture list, which
     this app's validator now understands too.
     """
@@ -10891,6 +11116,7 @@ async def main() -> int:
     await test_cloud()
     await test_reverse()
     await test_new_image_families()
+    await test_moss_and_anima_control()
     await test_approach()
     await test_ipadapter()
     await test_qwen_edit()

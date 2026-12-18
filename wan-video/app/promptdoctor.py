@@ -246,7 +246,10 @@ def check(
 
     # -- 9. artist spelling for this checkpoint
     if model:
-        art = [t for t, k in zip(pos, kpos) if k.startswith("artist:") or k.startswith("by ")]
+        # `@name` is Anima's spelling (its model card: "You must put @ in front
+        # of the artist. The effect will be very weak if you don't.").
+        prefixes = ("artist:", "by ", "@")
+        art = [t for t, k in zip(pos, kpos) if k.startswith(prefixes)]
         if art and not model.artist_form:
             out.append(Finding(
                 "artist-ignored", "warn",
@@ -257,9 +260,9 @@ def check(
                 action="none", tags=art,
             ))
         elif art and model.artist_form:
-            want = "artist:" if model.artist_form.startswith("artist:") else "by "
-            wrong = [t for t, k in zip(pos, kpos)
-                     if (k.startswith("artist:") or k.startswith("by ")) and not k.startswith(want)]
+            want = next(p for p in prefixes if model.artist_form.startswith(p)) \
+                if model.artist_form.startswith(prefixes) else "by "
+            wrong = [t for t, k in zip(pos, kpos) if k.startswith(prefixes) and not k.startswith(want)]
             if wrong:
                 out.append(Finding(
                     "artist-form", "info",
