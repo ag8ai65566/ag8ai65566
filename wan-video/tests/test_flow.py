@@ -10726,6 +10726,71 @@ async def test_lora_download() -> None:
         await runner.cleanup()
 
 
+def test_move_to_drive() -> None:
+    """move-to-drive.bat moves the whole install to another drive (C: full).
+
+    It deletes a folder holding every model and every finished picture, and no
+    PowerShell runs here, so the order of the dangerous steps is pinned in the
+    text: take stock, refuse links, copy, check every file, ask - and only then
+    delete and leave a junction behind.
+    """
+    section("move to another drive")
+    bat = (ROOT / "move-to-drive.bat").read_text(encoding="ascii")
+    call = next((l.strip() for l in bat.splitlines()
+                 if l.lower().startswith("powershell") and "move-to-drive.ps1" in l), "")
+    check(bool(call), "move-to-drive.bat runs move-to-drive.ps1")
+    check('-File "%HERE%move-to-drive.ps1" %*' in call, "…passing -Drive / -Target through")
+    check(call.endswith("& pause"),
+          "…with the closing pause on the same line: cmd re-reads a .bat after every line, "
+          "and by then the folder may be gone")
+    check(0 <= bat.find('cd /d "%TEMP%"') < bat.find(call),
+          "…started from %TEMP%, so its own window does not hold the folder it moves")
+
+    ps = (ROOT / "move-to-drive.ps1").read_bytes().decode("utf-8-sig").replace("\r\n", "\n")
+    body = ps[ps.index("function Move-Tree"):]
+    body = body[:body.index("\n}\n")]
+    steps = ["$before = Get-Inventory $from", "if ($before.Links.Count)", "& robocopy.exe $from $to",
+             "$after = Get-Inventory $to", "& $confirm", "Remove-Tree $from", "-ItemType Junction"]
+    where = [body.find(s) for s in steps]
+    check(min(where) >= 0 and where == sorted(where),
+          f"Move-Tree: take stock, refuse links, copy, check, ask, delete, junction - in that order ({where})")
+    check(not re.search(r"/(MIR|MOVE?|PURGE)\b", body, re.I),
+          "…its copy never deletes anything (no /MIR, /MOV, /MOVE, /PURGE)")
+    check("if ($checked) { $flags = @('/XO') + $flags }" in body,
+          "…keeps newer files on the new drive only after a fully checked copy "
+          "(a half-copied file from an interrupted run is copied again)")
+    verify = body[body.index("$after = Get-Inventory $to"):body.index("& $confirm")]
+    check("$now[0] -eq $was[0]" in verify and "$bad.Count" in verify and "return 0.0" in verify,
+          "…every file must be there at the same size, or nothing is deleted")
+
+    removals = [m.start() for m in re.finditer(r"Remove-Tree \$", ps)]
+    check(len(removals) == 2, f"Remove-Tree is used in exactly two places ({len(removals)})")
+    uv = ps[ps.index("$uvInv = Get-Inventory $uvCache"):ps.index("Remove-Tree $uvCache")]
+    check("$uvInv.Links.Count" in uv, "…the uv cache only after checking it holds no links")
+    remove = ps[ps.index("function Remove-Tree"):ps.index("function Save-Memo")]
+    check("attrib.exe" in remove and "'/MIR'" in remove and "$empty, $path" in remove,
+          "Remove-Tree empties a folder by mirroring an empty one (long paths, read-only git objects)")
+
+    launcher = (ROOT / "update-and-start.bat").read_text(encoding="ascii")
+    memo = re.search(r'set "MEMO=%LOCALAPPDATA%\\([^"]+)"', launcher).group(1)
+    check(f"Join-Path $env:LOCALAPPDATA '{memo}'" in ps and "UTF8Encoding $false" in ps,
+          f"the launcher's memory ({memo}) is pointed at the new place, written the way the launcher writes it")
+    check("Save-Memo $dst" in ps[ps.index("$confirm = {"):ps.index("$freed = Move-Tree $src $dst")],
+          "…once the new copy is checked, whether or not the old one is deleted")
+
+    for name in ("start.bat", "app/server.py"):
+        check((ROOT / name).is_file() and name.replace("/", "\\") in ps,
+              f"it refuses to run outside the app folder ({name} must be there)")
+    check("$mine = @($PID, $parentId)" in ps and "ParentProcessId" in ps,
+          "running programs are found by path and command line, children included, never itself")
+    check("-Optional" in ps[ps.index("$hf = Join-Path"):],
+          "moving the Hugging Face cache is optional: a problem there is a warning, not a failure")
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    guide = (ROOT / "docs" / "guide.md").read_text(encoding="utf-8")
+    check("move-to-drive.bat" in readme and "move-to-drive.bat" in guide,
+          "README and the guide say how to use it")
+
+
 async def test_watcher() -> None:
     section("watcher")
     import importlib
@@ -10842,6 +10907,7 @@ async def main() -> int:
     test_windows_script_encoding()
     test_git_stderr_is_not_an_error()
     test_update_script_is_atomic()
+    test_move_to_drive()
     await test_watcher()
     if live:
         await test_graphs(os.environ.get("COMFY_URL", "http://127.0.0.1:8188"))

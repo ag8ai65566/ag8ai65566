@@ -238,6 +238,14 @@ MiniMax H3 光權重就 44GB、建議 24GB 顯存；10GB 的卡跑得動但非�
 > `venv\Scripts\python.exe -m pip` 而不是 `pip.exe`（`.exe` 捷徑寫死絕對路徑，搬家就壞）。
 > 所以覺得放桌面會被 Windows 擋，直接把整個資料夾拖到 `C:\anim` 就好，模型不用重下。
 
+**C 槽快滿了？** 先關掉 app、ComfyUI、WanGP 的黑色視窗，再雙擊 `move-to-drive.bat`。
+它把整個資料夾（程式、ComfyUI 和所有模型、venv、成品、`.env`、WanGP）搬到 E 槽：
+先複製，逐一核對每個檔案都在、大小一樣，**你按 Y 之後才刪舊的**，最後在舊位置留一個不佔空間的
+目錄連結（junction），舊捷徑照樣能用；`update-and-start.bat` 記住的位置也會改成新的。
+中途關掉或失敗都不會少東西，重跑會接著複製。搬到別的磁碟：在資料夾裡開命令列打
+`move-to-drive.bat -Drive D`。最後它會問要不要順便清掉 pip／uv 的下載快取、把 Hugging Face 快取也搬過去。
+（這支腳本還沒在 Windows 上實際跑過，PowerShell 語法也沒辦法在這裡檢查。）
+
 ### Linux + Docker
 
 ```bash
@@ -1076,6 +1084,7 @@ setup-windows.ps1      Windows 原生安裝（不用 Docker）
 start-windows.ps1      Windows 啟動 · update-windows.ps1 更新程式碼（不動模型）
 install.bat / start.bat / update.bat   上面三支的雙擊包裝
 update-and-start.bat   單一啟動檔：可以放桌面，自己找到 app 資料夾，更新後啟動（選單 4 = WanGP）
+move-to-drive.bat      整個搬到別的磁碟（預設 E 槽）：複製 → 逐檔核對 → 你按 Y 才刪舊的 → 舊位置留連結
 wangp-windows.ps1      安裝／啟動／更新 WanGP（另一個 app，裝在 WanGP\；wangp.bat 是雙擊包裝）
 setup-codex.bat        選用：裝 OpenAI Codex 並註冊給 Claude Code 當工具
                        （見 docs/codex-mcp.md；憑證由你自己輸入，不經過腳本）
