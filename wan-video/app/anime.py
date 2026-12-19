@@ -18,18 +18,21 @@ The redraw itself is an ordinary image job: an SDXL anime checkpoint with the
 ControlNet Union model in its line-art mode, the panel's edges as the guide.
 Nothing here needs a GPU or a download.
 
-What it cannot do, said plainly: lettering drawn straight onto the art with no
-balloon (most sound effects) is not found, and a balloon whose outline is
-broken by the panel border can be missed. Both show up in the redraw as
-shapes, not readable text, because the redraw does not copy text; they are
-still worth a look.
+Two ways to find the lettering. With the optional detector model downloaded
+(`DETECTOR`, 168MB, CPU) it finds balloons and also lettering drawn straight
+onto the art - most sound effects. Without it a heuristic finds balloons only:
+lettering with no balloon stays, and shows up in the redraw as shapes, not
+readable text, because the redraw does not copy text.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from PIL import Image, ImageFilter
+
+from registry import ModelFile
 
 try:                                     # shipped with ComfyUI's own requirements
     import numpy as np
@@ -58,10 +61,13 @@ class Lettering:
 
     mask: "np.ndarray | None" = None     # True where lettering (with its balloon) is
     boxes: list[tuple[int, int, int, int]] = field(default_factory=list)
+    free: int = 0                        # places with lettering and no balloon
+    balloons: int | None = None          # None: every box is a balloon
 
     @property
     def found(self) -> int:
-        return len(self.boxes)
+        """Balloons and caption boxes taken out."""
+        return len(self.boxes) if self.balloons is None else self.balloons
 
 
 def find_lettering(panel: Image.Image) -> Lettering:
@@ -161,10 +167,132 @@ def _in_lines(hole_labels, marks) -> float:
     return lined / len(marks)
 
 
+# -- the detector (optional download) ------------------------------------------------
+
+# ogkalu/comic-text-and-bubble-detector: RT-DETR v2 (r50vd), Apache-2.0, trained
+# on about 11k manga, webtoon, manhua and western comic pages. Classes: bubble,
+# text inside a bubble, text outside one. detector.onnx is 168,481,531 bytes,
+# sha256 065744e9...bd195 (Hugging Face API, 2026-12-18). Its
+# preprocessor_config.json: RGB stretched to 640x640, divided by 255, no
+# normalising; `orig_target_sizes` [width, height] makes it answer in the
+# picture's own pixels. Runs on the CPU through onnxruntime, about 0.25 s a
+# panel on the user's machine.
+DETECTOR = ModelFile("ogkalu/comic-text-and-bubble-detector", "detector.onnx",
+                     "detectors/comic-text", 168_481_531)
+DETECT_SIZE = 640
+BUBBLE, TEXT_IN_BUBBLE, TEXT_FREE = 0, 1, 2
+# A panel's sound effect scored 0.58 and 0.45 on the 3080 test page; balloons
+# score 0.9 and up.
+MIN_SCORE = 0.4
+
+_sessions: dict[str, object] = {}
+
+
+@dataclass(frozen=True)
+class Mark:
+    kind: int                            # BUBBLE / TEXT_IN_BUBBLE / TEXT_FREE
+    score: float
+    box: tuple[int, int, int, int]       # x0, y0, x1, y1 in the panel's pixels
+
+
+def detector_file(models_dir: Path) -> Path:
+    return Path(models_dir) / DETECTOR.folder / DETECTOR.name
+
+
+def detector_installed(models_dir: Path) -> bool:
+    found = detector_file(models_dir)
+    return found.is_file() and found.stat().st_size == DETECTOR.size
+
+
+def _session(model: Path):
+    key = str(model)
+    if key not in _sessions:
+        import onnxruntime as ort  # lazily: a large optional dependency
+
+        _sessions[key] = ort.InferenceSession(key, providers=["CPUExecutionProvider"])
+    return _sessions[key]
+
+
+def detect(panel: Image.Image, model: Path, min_score: float = MIN_SCORE) -> list[Mark]:
+    """The detector's boxes for one panel, best first.
+
+    One panel at a time, not the page: a sound effect is small against a whole
+    page stretched to 640 pixels, and on the test page it was only found when
+    its panel was shown alone.
+    """
+    rgb = panel.convert("RGB")
+    w, h = rgb.size
+    pixels = np.asarray(rgb.resize((DETECT_SIZE, DETECT_SIZE), Image.BICUBIC), dtype=np.float32)
+    batch = (pixels / 255.0).transpose(2, 0, 1)[None]
+    labels, boxes, scores = _session(model).run(
+        None, {"images": batch, "orig_target_sizes": np.array([[w, h]], dtype=np.int64)})
+    marks = []
+    for kind, box, score in zip(labels[0], boxes[0], scores[0]):
+        if float(score) < min_score or int(kind) not in (BUBBLE, TEXT_IN_BUBBLE, TEXT_FREE):
+            continue
+        x0, y0, x1, y1 = (float(v) for v in box)
+        x0, x1 = sorted((max(0, min(w, round(x0))), max(0, min(w, round(x1)))))
+        y0, y1 = sorted((max(0, min(h, round(y0))), max(0, min(h, round(y1)))))
+        if x1 - x0 >= 4 and y1 - y0 >= 4:
+            marks.append(Mark(int(kind), float(score), (x0, y0, x1, y1)))
+    return sorted(marks, key=lambda m: -m.score)
+
+
+def from_marks(panel: Image.Image, marks: list[Mark]) -> Lettering:
+    """The detector's boxes as a mask of what to paint out.
+
+    A balloon is not its box: the corners of the box are picture. Inside the
+    box the balloon is the biggest light area, with its letters filled in, as
+    the heuristic finds it. Lettering with no balloon has nothing to follow,
+    so its box goes whole. A box mostly covered already (the same balloon
+    found twice, text inside a balloon that is going anyway) is skipped.
+    """
+    gray = np.asarray(panel.convert("L"))
+    h, w = gray.shape
+    mask = np.zeros((h, w), bool)
+    boxes: list[tuple[int, int, int, int]] = []
+    loose = np.zeros((h, w), bool)      # lettering with no balloon, to count
+    balloons = 0
+    light = gray > 200
+    order = sorted(marks, key=lambda m: (m.kind != BUBBLE, -m.score))
+    for mark in order:
+        x0, y0, x1, y1 = mark.box
+        if mask[y0:y1, x0:x1].mean() > 0.6:
+            continue
+        if mark.kind != TEXT_FREE:
+            balloons += 1               # a balloon, or a caption with no outline
+        if mark.kind == BUBBLE:
+            labels, count = ndimage.label(light[y0:y1, x0:x1])
+            inside = None
+            if count:
+                sizes = np.bincount(labels.ravel())
+                sizes[0] = 0
+                inside = ndimage.binary_fill_holes(labels == sizes.argmax())
+                if inside.sum() < 0.3 * inside.size:
+                    inside = None       # a dark or broken balloon: take the box
+            if inside is None:
+                mask[y0:y1, x0:x1] = True
+            else:
+                mask[y0:y1, x0:x1] |= inside
+        else:
+            mask[y0:y1, x0:x1] = True
+            if mark.kind == TEXT_FREE:
+                loose[y0:y1, x0:x1] = True
+        boxes.append(mark.box)
+    if not boxes:
+        return Lettering()
+    # One sound effect can come back as a small box and a big one round it
+    # (「ガキィン！」 did, on the 3080): count the places, not the boxes.
+    free = int(ndimage.label(loose)[1])
+    grow = max(3, int(min(h, w) * 0.012))
+    mask = ndimage.binary_dilation(mask, iterations=grow)
+    return Lettering(mask=mask, boxes=boxes, free=free, balloons=balloons)
+
+
 def erase(panel: Image.Image, lettering: Lettering) -> Image.Image:
     """The panel with its balloons painted out in paper white."""
     out = panel.convert("L")
-    if lettering.mask is None or not lettering.found:
+    if lettering.mask is None or not lettering.boxes:
         return out
     pixels = np.asarray(out, dtype=np.uint8).copy()
     pixels[lettering.mask] = 255
@@ -258,8 +386,8 @@ def lineart(picture: Image.Image) -> Image.Image:
     return Image.fromarray(np.where(ink, 255, 0).astype(np.uint8), "L")
 
 
-def guide(panel: Image.Image, width: int = WIDTH, height: int = HEIGHT
-          ) -> tuple[Image.Image, Lettering]:
+def guide(panel: Image.Image, width: int = WIDTH, height: int = HEIGHT,
+          marks: list[Mark] | None = None) -> tuple[Image.Image, Lettering]:
     """Everything above, in order: the picture handed to ControlNet.
 
     Where nothing is drawn - the canvas outside the panel, the balloons that
@@ -268,10 +396,10 @@ def guide(panel: Image.Image, width: int = WIDTH, height: int = HEIGHT
     first try on the 3080 traced a ring round every removed balloon and a bar
     along the frame.
     """
-    lettering = find_lettering(panel)
+    lettering = find_lettering(panel) if marks is None else from_marks(panel, marks)
     lines = np.asarray(lineart(frame(erase(panel, lettering), width, height)))
     blank = np.zeros(panel.size[::-1], np.uint8)
-    if lettering.mask is not None and lettering.found:
+    if lettering.mask is not None and lettering.boxes:
         blank[lettering.mask] = 255
     framed = np.asarray(frame(Image.fromarray(blank, "L"), width, height, fill=255)) > 127
     # Wide enough to swallow a panel border the crop half-kept, and the soft

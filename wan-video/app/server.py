@@ -4527,7 +4527,19 @@ async def manga_status() -> JSONResponse:
         "onnx": _has_onnx(),
         "max_pages": mangaread.MAX_PAGES,
         "reads": [_manga_public(r) for r in reads[:_MANGA_KEEP]],
+        "anime": {
+            "missing": _anime_models()[2],
+            "detector": anime.detector_installed(config.MODELS_DIR),
+            "detector_size": anime.DETECTOR.size,
+        },
     })
+
+
+@app.post("/api/anime/detector/download")
+async def download_anime_detector() -> JSONResponse:
+    """The optional balloon-and-lettering detector for 漫畫 → 動畫."""
+    return JSONResponse(_queue_single("detector:comic-text", "漫畫對話框偵測",
+                                      anime.DETECTOR))
 
 
 @app.post("/api/manga/reader/{reader_id}/download")
@@ -4730,13 +4742,24 @@ def _anime_ready() -> None:
         raise HTTPException(400, "做成動畫要先下載：" + "；".join(missing) + "。")
 
 
-def _anime_guide(state: dict, index: int, crop: Image.Image) -> tuple[str, int]:
-    """Save one panel's line-art guide; (staged file name, balloons removed)."""
-    picture, lettering = anime.guide(crop)
+def _anime_guide(state: dict, index: int, crop: Image.Image) -> tuple[str, int, int]:
+    """Save one panel's line-art guide.
+
+    (staged file name, balloons removed, lettering with no balloon removed).
+    With the detector downloaded it finds both; without it, balloons only.
+    """
+    marks = None
+    if anime.detector_installed(config.MODELS_DIR):
+        try:
+            marks = anime.detect(crop, anime.detector_file(config.MODELS_DIR))
+        except Exception as exc:  # noqa: BLE001 - a broken download must not stop the read
+            state.setdefault("problems", []).append(
+                f"對話框偵測模型跑不起來（{type(exc).__name__}），第 {index} 格改用內建的找法。")
+    picture, lettering = anime.guide(crop, marks=marks)
     name = f"anime-{state['id']}-{index:03d}.png"
     config.STAGING_DIR.mkdir(parents=True, exist_ok=True)
     picture.save(config.STAGING_DIR / name, "PNG")
-    return name, lettering.found
+    return name, lettering.found, lettering.free
 
 
 async def _manga_ask(local: ComfyClient, reader, page_png: bytes, name: str,
@@ -4845,6 +4868,7 @@ async def _manga_run(state: dict, pages: list[tuple[str, Image.Image]], reader) 
         state["message"] = "建立短劇專案…"
         index = 0
         balloons = 0
+        free_text = 0
         for number, read in enumerate(reads, 1):
             for panel in read.panels:
                 crop = crops[index]
@@ -4852,9 +4876,10 @@ async def _manga_run(state: dict, pages: list[tuple[str, Image.Image]], reader) 
                 aspect = crop.width / max(1, crop.height)
                 if to_anime:
                     state["message"] = f"把第 {index} 格變成動畫線稿（拿掉對話框）…"
-                    guide, found = await loop.run_in_executor(
+                    guide, found, free = await loop.run_in_executor(
                         None, _anime_guide, state, index, crop)
                     balloons += found
+                    free_text += free
                     panels.append(mangaread.Panel(page=number, read=panel, aspect=aspect,
                                                   guide=guide, tags=scenes[index - 1]))
                     continue
@@ -4880,8 +4905,12 @@ async def _manga_run(state: dict, pages: list[tuple[str, Image.Image]], reader) 
             flows = mangaread.settle_flows(project.shots)
             project.note = (
                 f"由「漫畫 → 動畫」從 {len(pages)} 頁漫畫建立（{reader.label}）。"
-                f"拿掉了 {balloons} 個對話框；{flows} 顆鏡頭的動作接到下一顆（用首尾幀）。"
-                "下一步：按「生成全部關鍵幀」把每一格重畫成彩色動畫畫面，挑好再做影片。")
+                f"拿掉了 {balloons} 個對話框"
+                + (f"、{free_text} 處沒有框的字（狀聲字）" if free_text else "")
+                + f"；{flows} 顆鏡頭的動作接到下一顆（用首尾幀）。"
+                + ("" if anime.detector_installed(config.MODELS_DIR) else
+                   "沒有框的字（多數狀聲字）沒有拿掉：在「漫畫 → 動畫」卡片下載偵測模型（168MB）就會一起拿掉。")
+                + "下一步：按「生成全部關鍵幀」把每一格重畫成彩色動畫畫面，挑好再做影片。")
         else:
             project.delivery = mangaread.delivery_for(panels)
             if project.delivery.width > project.delivery.height:

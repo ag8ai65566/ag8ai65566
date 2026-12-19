@@ -11625,6 +11625,7 @@ async def test_manga_anime() -> None:
     the model's answer is scripted. The redraw and the videos themselves need
     the GPU and are not run here - see the live test.
     """
+    import tempfile
     import types as pytypes
 
     import anime
@@ -11693,6 +11694,66 @@ async def test_manga_anime() -> None:
     inside = erased.crop((x0 + 40, y0 + 40, x1 - 40, y1 - 40))
     check(min(inside.getdata()) == 255, "the balloon and its lettering are painted out in paper white")
     check(erased.getpixel((210, 330)) == 0, "…and the drawing around it is left alone")
+
+    # The optional detector. The real model is a 168MB download and is not run
+    # here: its boxes are written out, and a fake session stands in for it.
+    import numpy as np
+
+    sfx = drawn()
+    ImageDraw.Draw(sfx).text((60, 560), "BAM!", fill=0, font=font)   # lettering on the art
+    marks = [anime.Mark(anime.BUBBLE, 0.97, (325, 35, 575, 235)),
+             anime.Mark(anime.TEXT_IN_BUBBLE, 0.93, (370, 85, 540, 180)),
+             anime.Mark(anime.BUBBLE, 0.60, (330, 40, 570, 230)),     # the same balloon again
+             anime.Mark(anime.TEXT_FREE, 0.58, (50, 550, 200, 610)),
+             anime.Mark(anime.TEXT_FREE, 0.45, (48, 548, 205, 612))]  # and the same sound effect
+    by_model = anime.from_marks(sfx, marks)
+    check(by_model.found == 1 and by_model.free == 1,
+          f"one balloon and one sound effect, each counted once ({by_model.found}, {by_model.free})")
+    check(by_model.mask[135, 450] and by_model.mask[580, 120],
+          "the balloon and the lettering with no balloon are both painted out")
+    check(not by_model.mask[232, 328] and not by_model.mask[330, 210],
+          "…but not the corner of the balloon's box, nor the face")
+    wiped = anime.erase(sfx, by_model)
+    check(min(wiped.crop((55, 555, 195, 605)).getdata()) == 255,
+          "the sound effect is gone from the picture the line art is drawn from")
+    _, with_model = anime.guide(sfx, marks=marks)
+    check(with_model.free == 1, "the guide takes the detector's boxes when it has them")
+    only_free = anime.from_marks(sfx, [anime.Mark(anime.TEXT_FREE, 0.9, (50, 550, 200, 610))])
+    check(only_free.found == 0 and only_free.free == 1
+          and min(anime.erase(sfx, only_free).crop((55, 555, 195, 605)).getdata()) == 255,
+          "a panel with a sound effect and no balloon still has it painted out")
+    check(anime.from_marks(sfx, []).mask is None, "no boxes, nothing painted out")
+    nested = anime.from_marks(sfx, [anime.Mark(anime.TEXT_FREE, 0.58, (60, 555, 130, 605)),
+                                    anime.Mark(anime.TEXT_FREE, 0.45, (50, 550, 260, 612)),
+                                    anime.Mark(anime.TEXT_FREE, 0.50, (400, 700, 500, 760))])
+    check(nested.free == 2,
+          f"a small box inside a big one is one sound effect, not two (seen on the 3080) ({nested.free})")
+    twice = anime.from_marks(sfx, [anime.Mark(anime.BUBBLE, 0.9, (325, 35, 575, 235)),
+                                   anime.Mark(anime.BUBBLE, 0.8, (325, 35, 575, 235))])
+    check(twice.found == 1, f"the same balloon found twice is counted once ({twice.found})")
+
+    class FakeDetector:
+        fed: dict = {}
+
+        def run(self, _names, feed):
+            FakeDetector.fed = feed
+            return [np.array([[0, 2, 1, 0]]),
+                    np.array([[[10, 20, 110, 220], [-5, 5, 50, 900], [1, 1, 2, 2], [0, 0, 10, 10]]],
+                             dtype=np.float32),
+                    np.array([[0.9, 0.5, 0.95, 0.2]], dtype=np.float32)]
+
+    fake_model = Path(tempfile.mkdtemp()) / "detector.onnx"
+    anime._sessions[str(fake_model)] = FakeDetector()
+    got = anime.detect(Image.new("RGB", (600, 800), "white"), fake_model)
+    check([(m.kind, m.box) for m in got] == [(anime.BUBBLE, (10, 20, 110, 220)),
+                                              (anime.TEXT_FREE, (0, 5, 50, 800))],
+          f"the detector's answer: weak and tiny boxes dropped, the rest kept inside the panel ({got})")
+    images = FakeDetector.fed.get("images")
+    check(images is not None and images.shape == (1, 3, 640, 640) and float(images.max()) <= 1.0
+          and FakeDetector.fed["orig_target_sizes"].tolist() == [[600, 800]],
+          "it is fed what its preprocessor_config.json says: 640x640, divided by 255, size as [w, h]")
+    check(not anime.detector_installed(fake_model.parent.parent),
+          "the detector counts as installed only at its full size")
 
     guide, letters = anime.guide(drawn())
     check(guide.size == (anime.WIDTH, anime.HEIGHT) and letters.found == 1,
@@ -11867,6 +11928,40 @@ async def test_manga_anime() -> None:
                   "the character's colour design is in the cast")
             check("拿掉了" in project.note and "對話框" in project.note,
                   f"the note says how many balloons were taken out ({project.note[:60]})")
+            check("偵測模型" in project.note,
+                  "without the detector, the note says lettering with no balloon stayed, and how to fix it")
+
+            # With the detector: its boxes, counted in the note; a broken
+            # download falls back to the heuristic and says so.
+            real_installed, real_detect = anime.detector_installed, anime.detect
+            anime.detector_installed = lambda models_dir: True
+            anime.detect = lambda crop, model: [anime.Mark(anime.TEXT_FREE, 0.9, (5, 5, 60, 40))]
+            state = {"id": "dettest", "problems": []}
+            name, balloons_out, free_out = server._anime_guide(state, 1, drawn())
+            check(free_out == 1 and balloons_out == 0 and (config.STAGING_DIR / name).is_file(),
+                  "with the detector, its boxes are what is painted out")
+
+            def broken(crop, model):
+                raise RuntimeError("bad file")
+            anime.detect = broken
+            name, balloons_out, free_out = server._anime_guide(state, 2, drawn())
+            check(balloons_out == 1 and free_out == 0 and any("偵測模型" in p for p in state["problems"]),
+                  "a detector that will not run falls back to the heuristic, and says so")
+            anime.detector_installed, anime.detect = real_installed, real_detect
+
+            status = json.loads((await server.manga_status()).body)
+            check(status["anime"]["detector"] is False
+                  and status["anime"]["detector_size"] == anime.DETECTOR.size
+                  and status["anime"]["missing"] == [],
+                  "the card is told what 做成動畫 still needs, before anyone presses 開始讀")
+            queued = []
+            real_queue = server._queue_single
+            server._queue_single = lambda key, label, file: queued.append((key, file)) or {"ok": True}
+            await server.download_anime_detector()
+            server._queue_single = real_queue
+            check(queued and queued[0][1].repo == "ogkalu/comic-text-and-bubble-detector"
+                  and queued[0][1].folder == "detectors/comic-text",
+                  "the card's download button queues the detector into its own folder")
             check("katana" in first.extra and "monochrome" not in first.extra
                   and "speech" not in first.extra and "black hair" not in first.extra,
                   f"the panel keeps the tagger's scene tags, not its black-and-white ones ({first.extra})")
@@ -12008,6 +12103,8 @@ async def test_manga_anime() -> None:
     check("flow: !!s.flow" in html, "saving the shot table keeps which shots flow on")
     check('id="qksuggest"' in html and "/api/motion/suggest" in html,
           "the 做一段影片 card has AI 幫我寫動作")
+    check('id="mganime"' in html and "/api/anime/detector/download" in html,
+          "the 漫畫 → 動畫 card shows what anime mode needs, with the detector's download button")
 
     import comfy_client
     missing = FileNotFoundError(2, "No such file or directory", "C:/x/.thumbs/a.jpg")

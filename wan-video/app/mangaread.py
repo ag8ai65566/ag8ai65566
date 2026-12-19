@@ -189,13 +189,18 @@ class Context:
 # colour design for the whole story; consecutive panels of one movement are
 # joined by a first-and-last-frame clip, so the model says which ones are; and
 # the motion is the whole action, not a breath and a blink on a still.
-ANIME_CHARACTER = (', "colors": "their colour design as English danbooru tags, for a colour '
-                   'anime: hair colour and style, eye colour, each piece of clothing with its '
-                   'colour - e.g. long hair, black hair, red eyes, white shirt, blue skirt"')
+# Colours, and the features that make a character the same person in every
+# frame. Colours alone were not enough on the 3080: the samurai's close-up had
+# a moustache, his full-body panel did not say so, and the redraw gave the
+# episode two different men.
+ANIME_CHARACTER = (', "colors": "their look as English danbooru tags, the same in every frame of a '
+                   'colour anime: hair colour and style, eye colour, facial hair, scars, glasses, '
+                   'build, each piece of clothing with its colour - e.g. short hair, black hair, '
+                   'brown eyes, mustache, scar on cheek, muscular, black kimono, white hakama"')
 ANIME_PANEL = (',\n   "flow": "true if the NEXT panel shows the same moment carrying straight on '
                '(same characters, same place, the movement continues), else false"')
 ANIME_RULES = """
-- This becomes a colour anime. The page is black and white: choose a colour design for every character that suits them, and keep it identical on every page.
+- This becomes a colour anime. The page is black and white: choose a colour design for every character that suits them, and keep it identical on every page. Look at the panels where each character is drawn largest and write down what makes them recognisable (facial hair, scars, glasses, hairstyle, build): a full-body panel draws the face too small to show it, and the colour design is what every panel is drawn from.
 - motion is the whole action the panel shows or implies, performed from start to finish in the clip, the way an anime cut animates it: she draws the sword and swings it down; he turns around and runs out of frame; they lean in and hug. Large, clear, physical movement - not a blink or a breath on a still picture.
 - motion never mentions lettering, speed lines or other drawn effects: those are not animated.
 - flow is true only when the next panel continues this very movement, with the same characters, from a similar angle. Most neighbouring panels are cuts: another character, another place, a close-up of a face, a reaction - all false. When unsure, false. The last panel of the page may flow into the first panel of the next page."""

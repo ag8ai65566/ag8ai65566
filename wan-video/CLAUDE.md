@@ -67,7 +67,7 @@ FastAPI 後端（`app/server.py`）＋單頁前端（`app/static/index.html`）�
 ## 怎麼開發
 
 - 測試（不需要顯卡）：在 `wan-video` 資料夾執行 `python tests/test_flow.py`，最後一行是 `所有測試通過`
-  （2026-12-18 是 4459 項，Windows 上約 2 分鐘）。`node tests/ui_smoke.js` 是模擬瀏覽器跑頁面的 JS，`test_flow.py` 也會叫它。需要先裝 `app/requirements.txt`；在使用者電腦上可以直接用安裝資料夾的
+  （2026-12-18 是 4477 項，Windows 上約 2 分鐘）。`node tests/ui_smoke.js` 是模擬瀏覽器跑頁面的 JS，`test_flow.py` 也會叫它。需要先裝 `app/requirements.txt`；在使用者電腦上可以直接用安裝資料夾的
   `venv\Scripts\python.exe`。有 PowerShell 的話，測試也會檢查每支 `.ps1` 的語法（雲端沒辦法做這件事）。
 - 對真的 ComfyUI 驗證每個工作流程：`COMFY_URL=http://127.0.0.1:8188 python tests/test_flow.py --live`；
   執行前檢查：`app/check.py`。

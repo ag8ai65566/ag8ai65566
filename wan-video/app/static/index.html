@@ -1169,16 +1169,17 @@
         自動開一個短劇專案。之後在下面「排一整集」檢查分鏡、一次生完、接成一支影片。
         <b>全程在你自己的電腦跑，圖不會送到任何雲端服務。</b></div>
       <div class="row" style="margin-top:8px;gap:12px;flex-wrap:wrap" role="radiogroup" aria-label="做成什麼樣子">
-        <label class="chk" style="flex:1;min-width:260px;align-items:flex-start">
-          <input type="radio" name="mgstyle" value="anime" checked>
-          <span><b>做成動畫（建議）</b><br><span class="s">拿掉對話框、每一格重新畫成<b>彩色 16:9 動畫畫面</b>
+        <label class="chk" style="flex:1;min-width:260px;align-items:flex-start;flex-wrap:nowrap">
+          <input type="radio" name="mgstyle" value="anime" checked style="margin-top:3px">
+          <span style="flex:1;min-width:0"><b>做成動畫（建議）</b><br><span class="s">拿掉對話框、每一格重新畫成<b>彩色 16:9 動畫畫面</b>
             （構圖照原格），角色整集同一套配色；連續動作的兩格用首尾幀把中間的動作補出來。
             要先有：NoobAI-XL 或 Illustrious、ControlNet Union Promax、Wan 2.2 I2V 14B。</span></span></label>
-        <label class="chk" style="flex:1;min-width:260px;align-items:flex-start">
-          <input type="radio" name="mgstyle" value="panels">
-          <span><b>原圖直接動</b><br><span class="s">每一格原封不動當第一幀，讓紙上的人物動起來。
+        <label class="chk" style="flex:1;min-width:260px;align-items:flex-start;flex-wrap:nowrap">
+          <input type="radio" name="mgstyle" value="panels" style="margin-top:3px">
+          <span style="flex:1;min-width:0"><b>原圖直接動</b><br><span class="s">每一格原封不動當第一幀，讓紙上的人物動起來。
             比較快，但對話框還在、黑白的、格子是什麼形狀影片就是什麼形狀。</span></span></label>
       </div>
+      <div class="s" id="mganime" style="margin-top:6px" aria-live="polite"></div>
 
       <div id="mgdrop" style="margin-top:10px">
         <strong>把漫畫頁拖進來（可以一次很多頁）</strong>
@@ -1207,8 +1208,8 @@
           ・<b>格子</b>：整齊的格線抓得準；斜格、破格、滿版跨頁可能抓錯，讀完在分鏡表裡刪改就好。<br>
           ・<b>對白</b>：會照抄對話框原文，翻譯和狀聲字放在每顆鏡頭的備註。小字、手寫字可能讀錯。<br>
           ・<b>對話框</b>：「做成動畫」會找出對話框、旁白框，從線稿上拿掉，重畫時那裡會補上背景。
-            <b>直接畫在圖上、沒有框的字</b>（多數狀聲字）找不到，重畫後可能留下看不懂的字形。
-            「原圖直接動」不會擦掉任何字。<br>
+            <b>直接畫在圖上、沒有框的字</b>（多數狀聲字）要另外下載<b>對話框偵測模型</b>（168MB，上面有按鈕）才找得到；
+            沒下載的話會留在線稿上，重畫後可能變成看不懂的形狀。「原圖直接動」不會擦掉任何字。<br>
           ・<b>上色</b>：黑白漫畫沒有顏色資訊，角色的髮色、眼睛、衣服顏色是模型<b>幫你決定</b>的，
             整集用同一套；不喜歡就到分鏡表的角色欄改「服裝」那一格。<br>
           ・<b>速度</b>：在 RTX 3080 上，第一頁約一分鐘（要先載入 7GB 的模型），之後每頁約 10 秒。
@@ -1703,7 +1704,7 @@ let CIV = { items: [], cursor: '', loading: false };
 const HOMETASKS = [
   { go: 'gen', icon: 'i-film', t: '讓一張圖動起來', d: '丟一張圖、寫一句「怎麼動」，幾分鐘後拿到影片。', focus: '#drop' },
   { go: 'img', icon: 'i-image', t: '打提詞畫一張圖', d: '動漫、寫實十幾種底模，也能用一句話改圖。' },
-  { go: 'sd', icon: 'i-panels', t: '漫畫變影片', d: '丟幾頁漫畫，AI 自己切格、讀對白、排好分鏡，每一格變一顆鏡頭。', focus: '#mgcard' },
+  { go: 'sd', icon: 'i-panels', t: '漫畫變動畫', d: '丟幾頁漫畫，AI 拿掉對話框、重畫成彩色 16:9 動畫，每一格變一顆會動的鏡頭。', focus: '#mgcard' },
   { go: 'sd', icon: 'i-clapper', t: '排一整集短劇', d: '角色表、分鏡表、整集一次生完，最後接成一支影片。', open: '#sdfull' },
   { go: 'img', icon: 'i-search', t: '看圖猜設定', d: '一張圖是用什麼提詞、模型、LoRA 做的，照著做出很像的。', click: '#inspbtn' },
   { go: 'img', icon: 'i-palette', t: '找畫風、混畫師', d: '繪師實驗室：每位畫師試畫一張、排名，再混出你要的畫風。', click: '#labbtn' },
@@ -1758,7 +1759,7 @@ async function renderHome(force) {
     row(!!mg.tagger, mg.tagger ? '看圖分析模型：已裝' : '看圖分析模型：還沒裝',
         '讀漫畫、看圖猜設定、訓練前檢查都會用到它。', mg.tagger ? '' : go('mdl', '去下載')),
     row(!!(reader && reader.installed), reader && reader.installed ? '讀漫畫模型：已裝' : '讀漫畫模型：還沒裝',
-        '「漫畫變影片」要用的 Qwen3.5 9B（7.3GB）。', reader && reader.installed ? '' : go('sd', '去下載')),
+        '「漫畫變動畫」要用的 Qwen3.5 9B（7.3GB）。', reader && reader.installed ? '' : go('sd', '去下載')),
   ];
   $('#homeready').innerHTML = rows.join('');
   $('#homeready').querySelectorAll('[data-hgo]').forEach((b) => b.onclick = () => {
@@ -7029,6 +7030,7 @@ async function planShot(shotId) {
     if (!target) return;
     target.flow = $('#sdflow').checked;
     await saveDrama(true);
+    await planShot(shotId);   // the end-frame buttons come and go with it
   };
   $('#sdplanclose').onclick = () => { box.classList.add('hidden'); SD.pending = null; };
 }
@@ -7418,12 +7420,44 @@ function renderManga() {
   } else {
     box.innerHTML = `用 <b>${esc(reader.label)}</b> 讀 · 已下載 ✓`;
   }
+  renderMangaAnime();
   const busy = !!(MG.read && MG.read.status === 'running');
   $('#mggo').disabled = !ready || busy || !MG.files.length;
   $('#mggo').title = !MG.files.length ? '先選漫畫頁' : '';
   $('#mgstop').classList.toggle('hidden', !busy);
   renderMangaState();
 }
+
+// 「做成動畫」 needs three more models and can use a fourth; say which before
+// the user picks pages, not only as an error after 開始讀.
+function renderMangaAnime() {
+  const box = $('#mganime'), st = MG.status || {}, an = st.anime;
+  if (!box) return;
+  const style = (document.querySelector('input[name="mgstyle"]:checked') || {}).value || 'anime';
+  if (style !== 'anime' || !an) { box.innerHTML = ''; return; }
+  let html = '';
+  if ((an.missing || []).length)
+    html += `<div class="warn">做成動畫還要先下載：${an.missing.map(esc).join('、')}。</div>`;
+  html += an.detector
+    ? '<div>沒有框的字（狀聲字）：用對話框偵測模型一起拿掉 ✓</div>'
+    : `<div>沒有框的字（多數狀聲字）現在拿不掉。下載<b>對話框偵測模型</b>（${gb(an.detector_size)}，在 CPU 上跑）就能一起拿掉：
+        <button class="ghost tiny" id="mgdetdl">下載偵測模型</button> <span id="mgdetnote"></span></div>`;
+  box.innerHTML = html;
+  const dl = $('#mgdetdl');
+  if (dl) dl.onclick = async () => {
+    dl.disabled = true;
+    const r = await fetch('/api/anime/detector/download', { method: 'POST' });
+    const d = await r.json().catch(() => ({}));
+    $('#mgdetnote').innerHTML = r.ok
+      ? '已開始下載，進度在「模型」分頁。下載好這裡會自己變。'
+      : `<span class="err">${esc(d.detail || '下載沒有開始')}</span>`;
+    if (r.ok && !MG.detpoll) MG.detpoll = setInterval(async () => {
+      await refreshManga();
+      if (MG.status && MG.status.anime && MG.status.anime.detector) { clearInterval(MG.detpoll); MG.detpoll = null; }
+    }, 8000);
+  };
+}
+document.querySelectorAll('input[name="mgstyle"]').forEach((r) => r.addEventListener('change', renderMangaAnime));
 
 function renderMangaState() {
   const r = MG.read, out = $('#mgstate');
