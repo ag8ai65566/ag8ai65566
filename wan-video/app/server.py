@@ -3830,6 +3830,19 @@ async def _queue_keyframe(payload: dict) -> str:
     return json.loads(bytes(response.body))["id"]
 
 
+# MiniMax H3 learnt from edited footage and cuts inside a clip by itself: on the
+# 3080 a 3 s shot of a ninja leaping from a tree spent half its length on the
+# bare trunk, and a first-and-last-frame clip jumped from the full figure to
+# the close-up in one frame. A drama shot is one cut - the episode is where the
+# editing happens - so its clips are asked for one take. With this sentence the
+# ninja stayed in frame while the camera swung to the tree, and the jump became
+# a fast push-in. Wan 2.2 never cut on the same shots and is not told.
+ONE_TAKE = {
+    "i2v": "一個鏡頭拍到底，不剪接、不換場景；角色、服裝和背景都維持第一幀的樣子。",
+    "flf": "一個鏡頭拍到底，不剪接，畫面連續地從第一幀變到最後一幀。",
+}
+
+
 def _video_payload(project, jobs: dict, shot) -> dict:
     """Everything one video job needs, including which file it starts from.
 
@@ -3878,6 +3891,8 @@ def _video_payload(project, jobs: dict, shot) -> dict:
         raise HTTPException(400, "還沒填「影片怎麼動」")
     if route is None:
         raise HTTPException(400, f"「{shot.method}」沒有設定路線")
+    if model is not None and model.family == "minimax_h3":
+        motion = motion.rstrip("。.!！ ") + "。" + ONE_TAKE["flf" if end_name else "i2v"]
     return {"source": output, "prompt": motion, "model": route.model_id,
             "seconds": shot.seconds, "end_source": end_name}
 
@@ -4708,10 +4723,15 @@ async def motion_suggest(image: UploadFile = File(...), hint: str = Form("")) ->
 # preference: NoobAI-XL and Illustrious are anime models trained on danbooru
 # tags, which is what the colour designs and the tagger speak.
 ANIME_CHECKPOINTS = ("noobai", "illustrious")
-# Video: the Wan 2.2 14B I2V weights take a last frame, so one model does both
-# the panels that cut and the ones that flow on - and the two kinds of clip
-# look alike. fp8 first: on the 3080 it was faster than Q4 (handoff, 2026-12).
-ANIME_VIDEO = ("wan22-14b-fp8", "wan22-14b-q8", "wan22-14b-q4")
+# Video: one model for the panels that cut and the ones that flow on, so the
+# two kinds of clip look alike - every one of these takes a last frame.
+# MiniMax H3 first: #1 open-weights model on Artificial Analysis's image-to-
+# video arena (checked 2026-12-18), and on the 3080 it drew the test page's
+# samurai as a moving anime shot - a push-in to his face as he turns - where
+# Wan 2.2 turned him on the spot. It costs time: 1344x768, 3 s, 6 steps was
+# 593 s cold against Wan fp8's ~320 s at 832x480. Then Wan, fp8 first: on the
+# 3080 it was faster than Q4 (handoff, 2026-12).
+ANIME_VIDEO = ("minimax-h3", "wan22-14b-fp8", "wan22-14b-q8", "wan22-14b-q4")
 
 
 def _anime_models() -> tuple[str, str, list[str]]:
@@ -4730,7 +4750,8 @@ def _anime_models() -> tuple[str, str, list[str]]:
                   if (model := registry.get(m)) is not None
                   and models.model_status(model)["installed"]), "")
     if not video:
-        missing.append("Wan 2.2 I2V 14B（fp8、Q8 或 Q4 任一個，「模型」分頁 → 影片模型）")
+        missing.append("影片模型 MiniMax H3（建議）或 Wan 2.2 I2V 14B（fp8、Q8、Q4 任一個），"
+                       "「模型」分頁 → 影片模型")
     return checkpoint, video, missing
 
 

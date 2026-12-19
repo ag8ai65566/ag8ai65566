@@ -1507,10 +1507,11 @@ def test_image_registry() -> None:
     # built from that template one-for-one - which is not the same as having
     # been run, and the note has to keep saying so.
     check(h3.runnable, "…and now has a graph of its own")
-    # Since then image-to-video has run on the user's RTX 3080 (the local
-    # self-test, 2026-12-18); first/last frame has not, and the note says which.
-    check("實跑過圖生影片" in h3.note and "首尾幀還沒實跑過" in h3.note,
-          "…which the note says has run once as image-to-video, but not first/last frame")
+    # Since then both modes have run on the user's RTX 3080 (2026-12-18: the
+    # self-test, then a manga page's shots and a first/last-frame clip at
+    # 1344x768). Long clips have not, and the note says which.
+    check("實跑過圖生影片" in h3.note and "首尾幀也實跑過" in h3.note and "長片段還沒試過" in h3.note,
+          "…which the note says has run as image-to-video and first/last frame, not long clips")
     check(h3.methods == ("i2v", "flf"),
           f"…doing both plain and first/last frame, through one node ({h3.methods})")
     # The text encoder was the int8 build on the strength of a note claiming
@@ -11881,6 +11882,24 @@ async def test_manga_anime() -> None:
             general=[("1boy", 0.9), ("monochrome", 0.9), ("greyscale", 0.9),
                      ("speech_bubble", 0.8), ("black_hair", 0.7), ("katana", 0.8), ("outdoors", 0.6)])
 
+        # Which video model an anime project gets: the best one installed.
+        real_status, real_checkpoints = server.models.model_status, server.installed_checkpoints
+        try:
+            server.installed_checkpoints = lambda: []
+            for have, want in (({"minimax-h3", "wan22-14b-fp8"}, "minimax-h3"),
+                               ({"wan22-14b-q4", "wan22-14b-fp8"}, "wan22-14b-fp8"),
+                               ({"wan22-14b-q4"}, "wan22-14b-q4"), (set(), "")):
+                server.models.model_status = (
+                    lambda m, have=have, *a, **k: {**real_status(m), "installed": m.id in have})
+                _, video, missing = saved[3]()
+                check(video == want,
+                      f"anime video with {sorted(have) or 'nothing'} installed: {video or '(none)'}")
+                if not want:
+                    check(any("MiniMax H3" in m and "Wan 2.2" in m for m in missing),
+                          "no video model: the message names H3 first, and Wan")
+        finally:
+            server.models.model_status, server.installed_checkpoints = real_status, real_checkpoints
+
         server._anime_models = lambda: ("", "", ["動漫底模 NoobAI-XL 或 Illustrious"])
         try:
             await server.manga_read([upload("p1.png", page)], "ltr", "", "", "anime")
@@ -12031,6 +12050,22 @@ async def test_manga_anime() -> None:
             check(video["model"] == "wan22-14b-fp8", "…on the project's Wan route")
             plain_video = server._video_payload(project, jobs, second)
             check(not plain_video["end_source"], "a cut is plain image-to-video")
+            check(not any(t in video["prompt"] + plain_video["prompt"] for t in server.ONE_TAKE.values()),
+                  "Wan is not told to keep to one take: it never cut on the test page")
+            # H3 cuts inside a clip on its own (seen on the 3080); a shot is one take.
+            for method in ("i2v", "flf"):
+                project.routes[method] = shortdrama.Route("minimax-h3")
+            h3_flow = server._video_payload(project, jobs, first)
+            h3_cut = server._video_payload(project, jobs, second)
+            check(h3_flow["model"] == h3_cut["model"] == "minimax-h3", "…and the same shots on H3")
+            check(h3_flow["prompt"].endswith(server.ONE_TAKE["flf"])
+                  and h3_cut["prompt"].endswith(server.ONE_TAKE["i2v"]),
+                  "H3 is asked for one take: from frame to frame on a flow, the first frame kept on a cut")
+            check(h3_cut["prompt"].startswith(plain_video["prompt"].rstrip("。.!！ "))
+                  and "。。" not in h3_cut["prompt"],
+                  f"…after the shot's own motion, joined cleanly ({h3_cut['prompt'][:40]})")
+            for method in ("i2v", "flf"):
+                project.routes[method] = shortdrama.Route("wan22-14b-fp8")
 
             videos: list[dict] = []
 
