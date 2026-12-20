@@ -25,9 +25,12 @@ Scoring has three parts, because "alike" means three different things:
 Correction is deliberately plain: tags the original has and the attempt lacks
 are added to the prompt, tags the attempt has and the original lacks go to the
 negative (unless the model has no negative), and when the layout is off the
-denoise is lowered so more of the original survives. No language model is in
-the loop - it is the part of the research systems this app does not have, and
-the page says so rather than pretending.
+denoise is lowered so more of the original survives. On a model that reads
+sentences (`natural`) the starting prompt can be the reading model's
+description (server.reverse_natural) and the corrections are added as plain
+words after it, not as a tag list; the reading model itself is not asked
+again between rounds - it takes the card for a minute each time, and the
+tagger's lists already say what is missing.
 
 The benchmark
 -------------
@@ -106,13 +109,41 @@ def _split(text: str) -> list[str]:
     return [t.strip() for t in str(text or "").split(",") if t.strip()]
 
 
+def _plain(tag: str) -> str:
+    """`rem \\(re:zero\\)` -> `rem (re:zero)`: the escaping only means something to tag models."""
+    return tag.replace("\\(", "(").replace("\\)", ")")
+
+
 def refine(prompt: str, negative: str, missing: list[str], extra: list[str], *,
-           zero_negative: bool, protected: str = "") -> tuple[str, str, list[str]]:
+           zero_negative: bool, protected: str = "",
+           natural: bool = False) -> tuple[str, str, list[str]]:
     """The next prompt and negative, and what changed, in words.
 
     `protected` is the starting prompt: a tag that was asked for is never
     pushed into the negative just because one attempt overdid it.
+    `natural`: the prompt is sentences (a model that learned from captions).
+    It is left as written, and what is missing goes after it as plain words.
     """
+    if natural:
+        missing = [_plain(t) for t in missing]
+        extra = [_plain(t) for t in extra]
+        text = prompt.lower()
+        added = [t for t in missing if t.lower() not in text][:MAX_ADD]
+        keep = {t.lower() for t in _split(protected) + _split(prompt)}
+        changes = []
+        if added:
+            prompt = prompt.rstrip(" ,")
+            prompt += (" Also " + ", ".join(added) + "." if prompt.endswith((".", "!", "?"))
+                       else ", " + ", ".join(added))
+            changes.append("描述補上：" + "、".join(added))
+        if not zero_negative:
+            neg_have = {t.lower() for t in _split(negative)}
+            banned = [t for t in extra if t.lower() not in neg_have
+                      and t.lower() not in text and t.lower() not in keep][:MAX_ADD]
+            if banned:
+                negative = ", ".join(_split(negative) + banned)
+                changes.append("負面提詞加上：" + "、".join(banned))
+        return prompt, negative, changes
     have = {t.lower() for t in _split(prompt)}
     keep = {t.lower() for t in _split(protected)} | have
     added = [t for t in missing if t.lower() not in have][:MAX_ADD]
@@ -199,6 +230,7 @@ class Run:
     status: str = "running"
     message: str = ""
     benchmark: bool = False
+    natural: bool = False    # the model reads sentences: corrections as plain words
 
     def public(self) -> dict:
         data = asdict(self)
@@ -209,12 +241,12 @@ class Run:
 
 def new_run(*, original: str, base: dict, prompt: str, negative: str, max_rounds: int,
             per_round: int, target: float, start_from_original: bool, denoise: float,
-            benchmark: bool, zero_negative: bool) -> Run:
+            benchmark: bool, zero_negative: bool, natural: bool = False) -> Run:
     run = Run(id=uuid.uuid4().hex[:10], created=time.time(), original=original, base=dict(base),
               max_rounds=max(1, min(int(max_rounds), 12)),
               per_round=max(1, min(int(per_round), 4)),
               target=max(0.5, min(float(target), 0.99)),
-              zero_negative=zero_negative, benchmark=benchmark)
+              zero_negative=zero_negative, benchmark=benchmark, natural=natural)
     denoise = max(DENOISE_MIN, min(float(denoise), 0.9))
     if benchmark:
         run.arms = [
@@ -297,7 +329,8 @@ async def drive(run: Run, *, submit, wait, score, cancelled, save=lambda: None) 
                 best_attempt = next(a for r in arm.rounds for a in r.attempts if a.job == arm.best_job)
                 arm.prompt, arm.negative, changes = refine(
                     arm.prompt, arm.negative, best_attempt.missing, best_attempt.extra,
-                    zero_negative=run.zero_negative, protected=arm.rounds[0].prompt)
+                    zero_negative=run.zero_negative, protected=arm.rounds[0].prompt,
+                    natural=run.natural)
                 arm.denoise, note = next_denoise(arm.denoise, best_attempt.structure,
                                                  best_attempt.content)
                 rnd.changes = changes + ([note] if note else [])

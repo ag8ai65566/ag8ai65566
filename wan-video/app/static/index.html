@@ -3089,11 +3089,14 @@ async function renderUpscalers() {
     <div class="m ${x.installed ? 'installed':''}">
       <div class="top">
         <span class="name">${esc(x.label)}</span>
-        ${x.installed ? '<span class="tag done">已安裝</span>' : '<span class="tag">未下載</span>'}
+        ${x.installed ? '<span class="tag done">已安裝</span>'
+          : x.needs_wd ? '<span class="tag">已下載，還要一個 WD</span>' : '<span class="tag">未下載</span>'}
         <span class="s">${gb(x.size)}</span>
-        ${x.installed ? '' : `<button class="go" data-tg="${esc(x.id)}">下載 ${gb(x.size)}</button>`}
+        ${x.installed || x.needs_wd ? '' : `<button class="go" data-tg="${esc(x.id)}">下載 ${gb(x.size)}</button>`}
       </div>
       <div class="note">${esc(x.note)}</div>
+      ${x.needs_wd ? '<div class="note">它不負責年齡檢查，要先下載上面任何一個 WD 分析模型才能用。</div>' : ''}
+      ${x.kind !== 'wd' && !x.runtime ? '<div class="note">這台電腦的 Python 少了 PyTorch，跑一次 <code>update.bat</code>。</div>' : ''}
     </div>`).join('');
   $('#taglist').querySelectorAll('[data-tg]').forEach((b) => b.onclick = async () => {
     b.disabled = true;
@@ -4058,12 +4061,14 @@ $('#inspurlbtn').onclick = () => {
     msg.textContent = '向 CivitAI 查詢、下載圖片、分析中…';
     $('#inspurlgo').disabled = true;
     try {
+      const url = $('#inspurl').value;
       const r = await fetch('/api/inspect/civitai', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: $('#inspurl').value }) });
+        body: JSON.stringify({ url, tagger: inspTagger() }) });
       const d = await r.json();
       if (!r.ok) throw new Error(d.detail || r.statusText);
       const blob = await (await fetch(d.civitai.file)).blob();
       INSP = d;
+      INSP._url = url;
       INSP._file = new File([blob], `civitai-${d.civitai.id}.png`, { type: 'image/png' });
       INSP._preview = URL.createObjectURL(blob);
       INSP._picked = new Set();
@@ -4085,6 +4090,7 @@ $('#inspfile').onchange = async () => {
   box.innerHTML = '<div class="s">分析中…（第一次會慢一點，要載入模型）</div>';
   const form = new FormData();
   form.append('image', file);
+  form.append('tagger', inspTagger());
   try {
     const r = await fetch('/api/inspect', { method:'POST', body: form });
     const d = await r.json();
@@ -4099,6 +4105,107 @@ $('#inspfile').onchange = async () => {
   }
   $('#inspfile').value = '';
 };
+
+// Which tagger describes the picture: the user's last choice, if it is still
+// installed (the server falls back to the first WD one otherwise).
+function inspTagger() { return P.get('tagger', ''); }
+
+// The same picture again with another tagger. A CivitAI link is asked again
+// by its link, so the record's own settings are kept.
+async function reinspect(tagger) {
+  const old = INSP;
+  if (!old) return;
+  P.set('tagger', tagger);
+  const sel = $('#insptagger');
+  if (sel) sel.disabled = true;
+  try {
+    let r;
+    if (old._url) {
+      r = await fetch('/api/inspect/civitai', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: old._url, tagger }) });
+    } else {
+      const form = new FormData();
+      form.append('image', old._file);
+      form.append('tagger', tagger);
+      r = await fetch('/api/inspect', { method: 'POST', body: form });
+    }
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.detail || r.statusText);
+    if (INSP !== old) return;            // a different picture was opened meanwhile
+    Object.assign(d, { _file: old._file, _preview: old._preview, _url: old._url,
+                       _picked: new Set(), _natural: old._natural });
+    INSP = d;
+    renderInspect();
+  } catch (e) {
+    if (sel) sel.disabled = false;
+    $('#insp').insertAdjacentHTML('afterbegin', `<div class="warn">換分析模型失敗：${esc(e.message)}</div>`);
+  }
+}
+
+// 寫成整句描述: the local reading model looks at the picture, with the tag
+// list in the box as hints. For the models that learned from captions.
+function naturalCard(d) {
+  const model = IMG.chosen;
+  const wants = tagStyle() === 'natural';
+  const n = d._natural || {};
+  return `<h2>整句描述（給吃句子的模型）</h2><div class="card" style="background:var(--panel2)${
+      wants ? ';border:1px solid var(--accent)' : ''}">
+    <div class="s">${wants
+      ? `你現在選的 <b>${esc((model && (model.short || model.label)) || '')}</b> 是看句子學的模型，標籤清單對它幾乎沒用 —— 建議用這個。`
+      : 'Z-Image、MOSS、Kromoss、Juggernaut 這類寫實／新模型是看整句描述學的，標籤清單對它們效果差。'}
+      按下去會用這台電腦的 Qwen3.5 9B（跟漫畫讀圖同一個）看這張圖，把上面的標籤當提示，寫成一段英文描述。
+      圖不會離開你的電腦；要等大約半分鐘到一分鐘，期間顯示卡會被它佔用。</div>
+    <div class="row" style="margin-top:6px">
+      <button class="ghost tiny" id="inspnatgo">${n.text ? '重寫一次' : '寫成整句描述'}</button>
+      <span class="s" id="inspnatmsg"></span>
+    </div>
+    <textarea id="inspnatural" style="margin-top:8px;min-height:90px${n.text ? '' : ';display:none'}"
+      aria-label="整句描述">${esc(n.text || '')}</textarea>
+    <label class="chk" id="inspusenatwrap" style="margin-top:6px${n.text ? '' : ';display:none'}">
+      <input type="checkbox" id="inspusenat" ${n.use !== false ? 'checked' : ''}>
+      按「套用」和「自動逼近」時，用這段描述當提詞（不勾就用標籤）</label>
+  </div>`;
+}
+
+function wireNatural() {
+  const d = INSP, go = $('#inspnatgo');
+  if (!go) return;
+  const box = $('#inspnatural'), use = $('#inspusenat');
+  const keep = () => { d._natural = { text: box.value.trim(), use: use.checked }; };
+  box.oninput = keep; use.onchange = keep;
+  go.onclick = async () => {
+    const msg = $('#inspnatmsg');
+    go.disabled = true;
+    msg.textContent = '看圖、寫描述中…（第一次要載入模型，會久一點）';
+    try {
+      const form = new FormData();
+      form.append('image', d._file);
+      const tagged = $('#insptags');
+      form.append('hints', tagged ? tagged.value : '');
+      const r = await fetch('/api/reverse/natural', { method: 'POST', body: form });
+      const out = await r.json();
+      if (!r.ok) throw new Error(out.detail || r.statusText);
+      if (INSP !== d) return;
+      box.value = out.prompt;
+      box.style.display = ''; $('#inspusenatwrap').style.display = '';
+      use.checked = true; keep();
+      msg.textContent = `${out.reader} 寫的。可以直接改。`;
+      go.textContent = '重寫一次';
+    } catch (e) { msg.innerHTML = `<span class="warn">${esc(e.message)}</span>`; }
+    go.disabled = false;
+  };
+}
+
+// The prompt 套用 and 自動逼近 start from: the file's own if it has one (exact),
+// else the sentence description when it is ticked, else the tag list.
+function inspectPrompt(d) {
+  const m = d.metadata || {};
+  if (m.prompt) return { text: m.prompt, natural: false };
+  const n = d._natural;
+  if (n && n.use && n.text) return { text: n.text, natural: true };
+  const tagged = $('#insptags');
+  return { text: (tagged ? tagged.value : '') || (d.recipe || {}).prompt || '', natural: false };
+}
 
 function renderInspect() {
   const d = INSP, m = d.metadata || {};
@@ -4157,8 +4264,22 @@ function renderInspect() {
     // character"). Dropping the character *name* alone is not enough for that -
     // the hair, eyes and body the tagger reported follow the character too - so
     // all three are separate switches.
-    parts.push('<h2>看圖猜到的內容（danbooru 標籤）</h2><div class="card" style="background:var(--panel2)">'
+    const pickTagger = (d.taggers || []).length > 1
+      ? `<label class="s" style="margin-left:auto">分析模型
+          <select id="insptagger" aria-label="分析模型">${d.taggers.map((x) =>
+            `<option value="${esc(x.id)}" ${x.id === d.tagger ? 'selected' : ''}>${esc(x.label)}</option>`).join('')}
+          </select></label>` : '';
+    // PixAI also names the series and the drawing style (an artist tag);
+    // clicking one adds it to the box. The artists this app never offers are
+    // dropped on the server before they get here.
+    const addable = (label, list) => (list || []).length
+      ? `<div class="words" style="margin-bottom:6px"><b class="s">${label}：</b>${list.map((x) =>
+          `<button class="tag insadd" data-add="${esc(x.name)}" title="信心 ${x.p}，按一下加進下面的提詞">${esc(x.name)} ＋</button>`).join('')}</div>`
+      : '';
+    parts.push(`<div class="row" style="margin-top:14px;align-items:center"><h2 style="margin:0">看圖猜到的內容（danbooru 標籤）</h2>${pickTagger}</div>`
+      + '<div class="card" style="background:var(--panel2)">'
       + (t.characters.length ? `<div class="words" style="margin-bottom:6px"><b class="s">角色：</b>${t.characters.map(chip).join('')}</div>` : '')
+      + addable('作品', t.copyrights) + addable('畫風', t.styles)
       + `<div class="words">${t.general.map(chip).join('')}</div>`
       + '<div class="row" style="margin-top:8px"><b class="s" style="align-self:center">要放進提詞的部分：</b>'
       + [['character', `角色名`, pp.character],
@@ -4174,6 +4295,7 @@ function renderInspect() {
       + `<textarea id="insptags" style="margin-top:8px;min-height:60px">${esc(t.prompt)}</textarea>`
       + '<div class="s" id="insppartnote"></div>'
       + '</div>');
+    parts.push(naturalCard(d));
   } else if ((d.blocked || []).length) {
     parts.push(`<div class="errbox">${esc(d.tagger_error)}</div>`);
   } else if (d.tagger_error) {
@@ -4200,7 +4322,17 @@ function renderInspect() {
   const dl = $('#getTagger');
   if (dl) dl.onclick = () => document.querySelector('.tabs button[data-tab="mdl"]').click();
   $('#inspapply').onclick = applyInspect;
+  const tsel = $('#insptagger');
+  if (tsel) tsel.onchange = () => reinspect(tsel.value);
+  $('#insp').querySelectorAll('.insadd').forEach((b) => b.onclick = () => {
+    const box = $('#insptags');
+    if (!box) return;
+    if (!box.value.toLowerCase().includes(b.dataset.add.toLowerCase()))
+      box.value = [box.value.trim(), b.dataset.add].filter(Boolean).join(', ');
+    b.disabled = true;
+  });
   wireInspectParts();
+  wireNatural();
   wireReverse();
 }
 
@@ -4323,8 +4455,9 @@ function reverseSections(d) {
     <label class="chk" style="margin-top:6px"><input type="checkbox" id="aporig" checked>
       從原圖開始（重畫強度 <input id="apden" type="number" min="0.3" max="0.9" step="0.05" value="0.45" style="width:76px">）
       —— 要「幾乎一樣」就勾著</label>
-    <div class="note">這個迴圈裡沒有語言模型：修正只會加減標籤、調重畫強度，所以它最擅長「這張圖」的重現，
-      不擅長把整個構圖用文字描述出來。每一輪大約等於生「每輪張數」張圖的時間。</div>
+    <div class="note">起始提詞跟「套用」用的一樣：勾了上面的整句描述就從那段描述開始。
+      每一輪之後，修正只會補上缺的東西、把多出來的放進負面提詞、調重畫強度（在吃句子的模型上用白話補，不會把描述打散成標籤），
+      中間不會再叫讀圖模型重寫。每一輪大約等於生「每輪張數」張圖的時間。</div>
     <div class="row" style="margin-top:6px">
       <button class="go tiny" id="apstart">開始自動逼近</button>
       <button class="ghost tiny" id="apbench" title="同一張圖、同一個起始提詞，兩條路線各跑一次，比分數">基準測試：只用提詞 vs 從原圖開始</button>
@@ -4421,6 +4554,7 @@ function wireReverse() {
       const form = new FormData();
       form.append('image', d._file);
       form.append('model', d.recipe.model_id);
+      form.append('tagger', d.tagger || '');
       const r = await fetch('/api/reverse/loras', { method: 'POST', body: form });
       const out = await r.json();
       if (!r.ok) throw new Error(out.detail || r.statusText);
@@ -4455,8 +4589,7 @@ function wireReverse() {
   const startRun = async (benchmark) => {
     const box = $('#aprun');
     if (!IMG.chosen) { box.innerHTML = '<div class="warn">先到圖片分頁選一個底模。</div>'; return; }
-    const tagged = $('#insptags');
-    const prompt = (d.metadata && d.metadata.prompt) || (tagged ? tagged.value : '') || (d.recipe || {}).prompt || '';
+    const prompt = inspectPrompt(d).text;
     const base = imagePayload();
     delete base.init_image;
     const form = new FormData();
@@ -4470,6 +4603,7 @@ function wireReverse() {
     form.append('from_original', $('#aporig').checked ? '1' : '');
     form.append('denoise', $('#apden').value);
     form.append('benchmark', benchmark ? '1' : '');
+    form.append('tagger', d.tagger || '');
     box.innerHTML = '<div class="s">準備中…（先分析原圖）</div>';
     try {
       const r = await fetch('/api/reverse/approach', { method: 'POST', body: form });
@@ -4495,6 +4629,7 @@ function wireReverse() {
       const form = new FormData();
       form.append('image', d._file);
       form.append('job', latest.id);
+      form.append('tagger', d.tagger || '');
       const r = await fetch('/api/reverse/compare', { method: 'POST', body: form });
       const c = await r.json();
       if (!r.ok) throw new Error(c.detail || r.statusText);
@@ -4556,17 +4691,21 @@ function wireInspectParts() {
 
 function applyInspect() {
   const d = INSP, m = d.metadata || {};
-  const tagged = $('#insptags');
   // The file's own prompt is exact; the tagger's is a description. Prefer the
-  // exact one, but let an edited tag list win if that is all there is.
-  const prompt = m.prompt || (tagged ? tagged.value : '');
+  // exact one, then the sentence description if it is ticked, then the tags.
+  const { text: prompt, natural } = inspectPrompt(d);
   if (prompt) { $('#iprompt').value = prompt; $('#iprompt').dataset.touched = '1'; }
   if (m.negative) { $('#inegative').value = m.negative; $('#inegative').dataset.touched = '1'; }
 
   const want = d.suggest_model || '';
   const byFile = IMG.models.find((x) => m.model &&
     x.file_name && x.file_name.toLowerCase() === String(m.model).toLowerCase());
-  const pick = byFile ? byFile.id : (IMG.models.some((x) => x.id === want) ? want : '');
+  const wanted = IMG.models.find((x) => x.id === want);
+  // A sentence description stays on a model that reads sentences: it is not
+  // moved onto a tag model just because the tags looked like anime.
+  const keepModel = natural && tagStyle() === 'natural';
+  const fits = wanted && (!natural || wanted.tag_style === 'natural');
+  const pick = byFile ? byFile.id : (!keepModel && fits ? want : '');
   if (pick) { $('#imodel').value = pick; onImageModelChange(); }
 
   setIfPresent('isteps', m.steps);
@@ -4620,8 +4759,9 @@ function applyInspect() {
       el.querySelector('.vm').textContent = sm.value; el.querySelector('.vc').textContent = sc.value;
     });
   });
-  $('#istatus').textContent = (m.source ? '參數已帶入。' : '提詞已帶入。')
+  $('#istatus').textContent = (m.source ? '參數已帶入。' : natural ? '整句描述已帶入。' : '提詞已帶入。')
     + '按生成就會照這組設定重畫。'
+    + (natural && tagStyle() !== 'natural' ? '（現在的底模是吃標籤的，整句描述在 Z-Image、MOSS、Juggernaut 這類模型上效果比較好。）' : '')
     + (picked.some((c) => !c.installed) ? '（有勾的 LoRA 還沒下載，下載好再按一次「套用」。）' : '');
   window.scrollTo({ top: 0, behavior: 'smooth' });
 }

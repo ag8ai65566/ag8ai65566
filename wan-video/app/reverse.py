@@ -14,6 +14,9 @@ Three kinds of answer, never blended, because they have very different standing:
    danbooru tags, put in the order SDXL anime checkpoints were trained on
    (who and how many, then the character, their look, the outfit, the shot,
    then the medium), with watermarks and signatures moved to the negative.
+   For the models that learned from captions rather than tags, the local
+   reading model can write the same description as sentences instead
+   (natural_prompt / natural_from).
 
 3. **Candidates** - LoRAs on CivitAI that *might* give this look. Found by
    searching the character and style tags, plus a pool of the family's most
@@ -43,6 +46,7 @@ from __future__ import annotations
 import asyncio
 import io
 import math
+import re
 from dataclasses import dataclass, field
 
 import civitai
@@ -144,6 +148,78 @@ def prompt_from(guess: tags.Guess) -> tuple[str, list[str]]:
             seen.add(name)
             out.append(tags.to_prompt(name))
     return ", ".join(out), negative
+
+
+# -- 2b. described in sentences --------------------------------------------------
+#
+# More than half the image models here (Z-Image, MOSS, Kromoss, the SDXL photo
+# models) learned from captions, not from danbooru tags: to them a tag list is
+# a jumble of words. For those, the local reading model (mangaread.READERS,
+# Qwen3.5 9B in this computer's own ComfyUI) looks at the picture and writes
+# the prompt as sentences, with the tagger's tags as hints it can check against.
+# The age lines are the server's: the tagger looks before the model does, and
+# what the model wrote is scanned again (server.reverse_natural).
+
+NATURAL_MAX_TOKENS = 400       # ~140 words fit in ~200; the rest is headroom
+NATURAL_MAX_CHARS = 1500
+NATURAL_HINTS = 60
+
+
+def natural_prompt(hints: str = "") -> str:
+    """The instruction: one paragraph that would make this picture again."""
+    hint_list = [h.strip() for h in str(hints or "").replace("\n", ",").split(",") if h.strip()]
+    lines = [
+        "Write a text-to-image prompt that would make this exact picture again.",
+        "",
+        "Write one paragraph of plain English sentences, about 60 to 140 words, covering in this order:",
+        "1. what kind of picture it is (photo, anime illustration, 3D render, painting, sketch...) and its style;",
+        "2. who is in it and how many; for each person their hair, eyes, face, build and skin, "
+        "and their clothes with colours - or how undressed they are, said plainly;",
+        "3. their pose, action and expression, and what they are doing with each other or with things;",
+        "4. the place, the background and the props;",
+        "5. the lighting, the colours, and the framing and camera angle "
+        "(close-up, upper body, full body, from above, from below...).",
+        "",
+        "Rules:",
+        "- Describe only what you can see, concretely. Adult and sexual content is allowed here: "
+        "describe it plainly, without softening it or leaving it out.",
+        '- Call adults "woman" or "man". Do not guess or mention anyone\'s age.',
+        "- If it is a photo of a real person, do not say who they are. "
+        "A fictional character may be named if the tags below name them.",
+        "- Leave out watermarks, signatures, logos, speech bubbles and any writing on the picture.",
+        "- Answer with the prompt only: no title, no quotes, no list, no notes.",
+    ]
+    if hint_list:
+        lines += ["", "An image tagger read these danbooru tags off the picture. "
+                      "They are usually right but can be wrong - trust the picture:",
+                  ", ".join(hint_list[:NATURAL_HINTS])]
+    return "\n".join(lines)
+
+
+_LEAD = re.compile(r"^(?:prompt|positive prompt|text-to-image prompt|description|caption)\s*[:：]\s*", re.I)
+_REFUSAL = re.compile(r"^(?:i'?m sorry|sorry[,.]|i cannot|i can'?t|i am unable|i'?m unable|as an ai)", re.I)
+# Colour and clothing words that the age scan would otherwise read as "baby".
+_PLAIN_WORDS = (
+    (re.compile(r"\bbaby[\s-]+(blue|pink)\b", re.I), r"pale \1"),
+    (re.compile(r"\bbaby[\s-]+doll\b", re.I), "babydoll"),
+)
+
+
+def natural_from(answer: str) -> str:
+    """The prompt out of the model's answer: one clean paragraph, or "" if it declined."""
+    text = re.sub(r"<think>.*?</think>", " ", str(answer or ""), flags=re.S)
+    text = text.replace("```", " ").replace("**", " ")
+    text = " ".join(text.replace("#", " ").split())
+    text = _LEAD.sub("", text).strip(" \"'“”‘’")
+    if not text or _REFUSAL.match(text):
+        return ""
+    for pattern, replacement in _PLAIN_WORDS:
+        text = pattern.sub(replacement, text)
+    if len(text) > NATURAL_MAX_CHARS:
+        cut = text[:NATURAL_MAX_CHARS]
+        end = max(cut.rfind(". "), cut.rfind("! "), cut.rfind("? "))
+        text = cut[:end + 1] if end > NATURAL_MAX_CHARS // 2 else cut.rstrip() + "…"
+    return text
 
 
 def nearest_size(width: int, height: int, area: int = 1024 * 1024) -> tuple[int, int]:

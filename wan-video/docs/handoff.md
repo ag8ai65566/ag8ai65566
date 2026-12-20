@@ -80,6 +80,44 @@
 - **首尾幀走 H3 實跑過**：第一幀↔開始圖差 3.7、最後一幀↔結束圖差 3.8（開始圖↔結束圖是 60）。
 - **沒驗證到**：H3 生的聲音內容（沒辦法聽）；H3 跑 5 秒以上的長鏡頭；記憶體只有 16GB 的電腦（H3 大概跑不動）。
 
+### 第六輪（2026-12-19：反推加「整句描述」和 PixAI Tagger）
+
+使用者先問 Qwen4（決定**先不裝，等官方支援**，見 memory），再問「現在有辦法很準確的看圖反推 prompt 了嗎」。
+查的結論：帶參數的圖讀得出原本的提詞；沒帶的圖**任何工具都找不回原提詞**，只能描述。
+當時的缺口是反推只吐 danbooru 標籤，但 14 個底模裡 9 個（`tag_style="natural"`）是吃句子的。使用者說「兩步都做」：
+
+- **整句描述**（`POST /api/reverse/natural`，`reverse.natural_prompt`／`natural_from`）：
+  - 用已經裝好的 Qwen3.5 9B（`mangaread.READERS`），走本機 ComfyUI 的 TextGenerateV2，跟「AI 幫我寫動作」共用 `_MOTION_LOCK`。
+  - 年齡兩道：寫之前 WD 看圖、也檢查使用者給的標籤提示（`_age_gate`）；寫出來再跑 `mangaread.blocked_words`。
+    `baby blue`／`baby doll` 先換成 `pale blue`／`babydoll`，不然會誤擋。
+  - `_reader_or_400`、`_age_gate`、`_ask_reader` 是從 `motion_suggest` 抽出來的，兩個端點共用。
+  - 前端：標籤卡片下面多一張「整句描述」卡片；勾著「用這段描述」時，`inspectPrompt()` 讓「套用」和「自動逼近」都從描述開始。
+    吃句子的底模選著時卡片有框線；用描述套用時不會把底模換成動漫（吃標籤）的。
+- **自動逼近**：`Run.natural`（伺服器用 `model.tag_style == "natural"` 設）。`approach.refine(natural=True)` 不拆描述，
+  缺的東西用白話接在後面（`Also x, y.`，去掉 `\(` 跳脫），多的放負面提詞但不放描述裡已經有的詞。
+  每輪之間**不再叫 Qwen 重寫**（每次佔顯示卡一分鐘），這點寫在頁面上。
+- **PixAI Tagger v1.0**（`pixai-labs/pixai-tagger-v1.0`，revision `9fe10add`，Apache-2.0，1,945,425,796 bytes）：
+  - **不執行倉庫附的 `tagger_pipeline.py`**（要 `trust_remote_code`＋timm）。讀過全文（沒有網路、檔案存取）後，
+    在 `app/pixai.py` 用純 PyTorch 重寫：ViTDet（窗口注意力＋第 7/15/23/31 層全域、2D RoPE 插值、平鋪的絕對位置）＋注意力池化＋線性層，
+    `load_state_dict(strict=True)` 只讀 safetensors 權重。398 個張量的名字和形狀跟官方檔逐一對過。
+  - **想用官方程式對照輸出時，自動模式的安全檢查擋掉了「執行下載來的程式」**，所以沒有跟官方實作逐值比對。
+    改做的驗證：同一張圖在顯示卡 bf16 和 CPU fp32 上結果一致（最大差 0.007，超過門檻的 25 個標籤完全相同）；
+    ComfyUI 的 example.png 得到 blonde_hair、1girl、pink_dress、animal_ears、blue_eyes、sky、grass… 很合理。
+  - **年齡檢查永遠是 WD**：PixAI 的詞彙裡只有 `BLOCKED_TAGS` 18 個的 6 個。`tags.installed()` 只有在有 WD 時才算 PixAI 可用，
+    而且 WD 排前面（`installed()[0]` 就是檢查用的）。選 PixAI 時，看圖猜設定、找相近 LoRA、比對、自動逼近都另外用 WD 檢查（`_blocked_by`），
+    WD 跑不起來就連標籤和配方都不給。比對（`/api/reverse/compare`）原本沒有檢查原圖，這輪也補上了。
+  - 它的「畫風」類有 `kedama_milk`、`toraishi_666`，`tags.describe` 用 `kaloscope.WITHHELD` 先拿掉。
+  - 門檻用它自己校正過的（general 0.17、character 0.27、copyright 0.24、style 0.15）；`describe` 的門檻參數不給就用該模型的。
+    `tags.vector` 只取 general＋character，兩種模型的「像不像」意思一樣。
+  - **跟 WD EVA02 比**（使用者自己 17 張有 ComfyUI 提詞的圖，361 個提詞標籤當答案）：各自門檻下抓到 65.7% 對 59.6%
+    （PixAI 每張多列約 2 個標籤），各自前 25 名 47.1% 對 44.9%。比較好但差不多，所以**沒有標推薦**，說明裡寫實際數字。
+  - 速度（3080）：熱機後一張 0.14 秒；CPU fp32 約 20 秒。**第一次要讀 2GB 的檔**：E 槽是傳統硬碟（ST16000NE000），
+    被 Qwen3.5 擠出檔案快取後要約 66 秒，快取裡只要約 8 秒。閒置 20 秒退出顯示卡、10 分鐘退出記憶體。
+- **實測**（開發版直接呼叫，接使用者電腦的 ComfyUI 0.49.0）：WD EVA02 和 PixAI 的看圖猜設定都正常、年齡檢查有跑；
+  Qwen3.5 對 example.png 寫出 135 字的描述，94 秒（含載入），內容對（畫風、金髮、眨眼、動物耳朵、粉紅洋裝、張開手、天空草地、全身正面）。
+- **沒驗證到**：用整句描述在 Z-Image／MOSS 上實際生圖，有沒有比用標籤更像（沒跑）；自動逼近在吃句子的模型上整個迴圈沒實跑過
+  （只有假 ComfyUI 的測試）；頁面上的新卡片沒在真瀏覽器裡點過（只有 `ui_smoke.js` 和 JS 語法檢查）；PixAI 沒有跟官方程式逐值比對。
+
 ## 第三輪（2026-12-18：漫畫 → 影片）
 
 - **安裝資料夾已經搬到 `E:\wan-video`**。`C:\anim\wan-video` 現在是指到它的 junction，
@@ -529,12 +567,13 @@ wan-video/
   - LTX-2.5 用聲音生對嘴鏡頭。
 - 影片放大（FlashVSR 當預設、SeedVR2 當高品質）、BiRefNet v2 去背、去閃爍。
 - **本機 LLM**（Qwen4-35B-A3B 或 Gemma 4）負責提詞、反推、劇本，取代送雲端的步驟，成人內容就不用出門。
+  （反推的整句描述 2026-12-19 先用已裝的 Qwen3.5 9B 做了；Qwen4 使用者決定等 ComfyUI／Comfy-Org 官方支援再加。）
 
 **P2 有空再做：**
 - 「官方範本執行器」：讓 LTX-2.3、Wan S2V／Animate、Qwen3-TTS、CosyVoice 3 這些「只下載」的模型能直接跑。
 - FLUX 3 klein（本機改圖、多張參考）、Krea 2、Ideogram 4.6、MiniMax H3 Image（雲端）。
 - 訓練分頁加 H3、Anima、MOSS、Krea 2 的預設。
-- 下載加速（hf_xet 多連線）、模型分頁的「社群最近在用什麼」、新的標籤器。
+- 下載加速（hf_xet 多連線）、模型分頁的「社群最近在用什麼」、~~新的標籤器~~（2026-12-19 加了 PixAI v1.0）。
 - 把「AI 圖對照庫」（前五名 54%）做進 app。
 
 報告裡的數字（LoRA 數、檔案大小、顯存）是 2026-12-18 查的，做之前要重新查證。

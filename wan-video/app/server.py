@@ -52,6 +52,7 @@ import library
 import localonly
 import mangaread
 import pagelayout
+import pixai
 import posebook
 import promptbook
 import prompts
@@ -4648,19 +4649,11 @@ async def manga_read(pages: list[UploadFile] = File(...), reading: str = Form("r
     return JSONResponse(_manga_public(state))
 
 
-_MOTION_LOCK = asyncio.Lock()
+_MOTION_LOCK = asyncio.Lock()   # one picture at a time through the reading model
 
 
-@app.post("/api/motion/suggest")
-async def motion_suggest(image: UploadFile = File(...), hint: str = Form("")) -> JSONResponse:
-    """The local reading model looks at one picture and drafts its motion.
-
-    Always this computer's ComfyUI, like the comic reader: the picture may be
-    adult and does not leave the machine. The tagger's age check runs first,
-    and what the model wrote is checked again, the same two lines the comic
-    reader holds.
-    """
-    hint = hint if isinstance(hint, str) else ""
+def _reader_or_400() -> mangaread.Reader:
+    """The installed reading model, after the checks every one-picture read needs."""
     installed = mangaread.installed(config.MODELS_DIR)
     reader = next((r for r in mangaread.READERS if r.id in installed), None)
     if reader is None:
@@ -4676,13 +4669,38 @@ async def motion_suggest(image: UploadFile = File(...), hint: str = Form("")) ->
         raise HTTPException(400, "缺少 onnxruntime 套件。關掉 app，跑一次 update.bat 就會裝好。")
     if _MOTION_LOCK.locked() or any(r["status"] == "running" for r in MANGA_READS.values()):
         raise HTTPException(409, "看圖模型正在忙（另一張圖或一份漫畫），等它好了再按。")
-    picture, _alpha, _mode = _open_still(await image.read(), "圖片")
+    return reader
+
+
+async def _wd_blocked(picture: Image.Image) -> list[str]:
+    """What the age check finds, read by a WD tagger.
+
+    Always a WD tagger (tags.installed puts them first, and counts PixAI only
+    beside one), whatever the page chose to describe the picture with: the
+    check's tags are in the WD vocabulary.
+    """
     loop = asyncio.get_running_loop()
     tagger = tags.installed(config.MODELS_DIR)[0]
     guess = await loop.run_in_executor(
         None, tags.describe, picture, tags.folder(config.MODELS_DIR, tagger), tags.DEFAULT_GENERAL)
-    if hit := reverse.blocked(guess):
+    return reverse.blocked(guess)
+
+
+async def _age_gate(picture: Image.Image, text: str = "") -> None:
+    """The tagger looks first: a picture or a hint with a minor in it stops here."""
+    if hit := sorted(set(await _wd_blocked(picture) + reverse.blocked_text(text))):
         raise HTTPException(400, f"看圖分析模型認出 {'、'.join(hit)}。這個 app 不做未成年人物的內容。")
+
+
+async def _ask_reader(reader: mangaread.Reader, picture: Image.Image, text: str, *,
+                      max_length: int, prefix: str) -> str:
+    """Show one picture to the reading model in this computer's ComfyUI; its answer.
+
+    Always the local ComfyUI, like the comic reader: the picture may be adult
+    and does not leave the machine, whatever the page header says about the
+    cloud. The model is unloaded afterwards - the next thing is an image or a
+    video model, and a 7GB reader left on the card is in its way.
+    """
     local = client
     async with _MOTION_LOCK:
         try:
@@ -4694,9 +4712,9 @@ async def motion_suggest(image: UploadFile = File(...), hint: str = Form("")) ->
         png = io.BytesIO()
         shrunk.save(png, "PNG")
         try:
-            uploaded = await local.upload_image(png.getvalue(), f"motion-{uuid.uuid4().hex[:8]}.png")
-            graph = mangaread.graph(reader.file.name, uploaded, mangaread.motion_prompt(hint),
-                                    max_length=512)
+            uploaded = await local.upload_image(png.getvalue(), f"{prefix}-{uuid.uuid4().hex[:8]}.png")
+            graph = mangaread.graph(reader.file.name, uploaded, text, seed=random.randint(1, 2**31 - 1),
+                                    max_length=max_length)
             if problems := await local.validate(graph):
                 raise HTTPException(500, "ComfyUI 不接受看圖寫字的工作流：" + "；".join(problems[:3]))
             queued: list[str] = []
@@ -4705,18 +4723,57 @@ async def motion_suggest(image: UploadFile = File(...), hint: str = Form("")) ->
         except ComfyError as exc:
             raise HTTPException(502, str(exc))
         finally:
-            # The next thing is a video model; a 7GB reader left on the card
-            # is in its way.
             try:
                 await local.free()
             except Exception:  # noqa: BLE001
                 pass
-    motion = mangaread.parse_motion(answers[-1] if answers else "")
+    return answers[-1] if answers else ""
+
+
+@app.post("/api/motion/suggest")
+async def motion_suggest(image: UploadFile = File(...), hint: str = Form("")) -> JSONResponse:
+    """The local reading model looks at one picture and drafts its motion.
+
+    The tagger's age check runs first, and what the model wrote is checked
+    again, the same two lines the comic reader holds.
+    """
+    hint = hint if isinstance(hint, str) else ""
+    reader = _reader_or_400()
+    picture, _alpha, _mode = _open_still(await image.read(), "圖片")
+    await _age_gate(picture)
+    answer = await _ask_reader(reader, picture, mangaread.motion_prompt(hint),
+                               max_length=512, prefix="motion")
+    motion = mangaread.parse_motion(answer)
     if not motion:
         raise HTTPException(502, "模型沒有寫出東西。再按一次試試。")
     if reasons := mangaread.blocked_words(motion):
         raise HTTPException(400, f"模型寫的描述裡有未成年相關的字（{'、'.join(reasons)}），不採用。")
     return JSONResponse({"motion": motion, "reader": reader.label})
+
+
+@app.post("/api/reverse/natural")
+async def reverse_natural(image: UploadFile = File(...), hints: str = Form("")) -> JSONResponse:
+    """反推 written as sentences, for the image models that learned from captions.
+
+    `hints` is the tag list the page is showing (the user may have trimmed
+    it); the model is told to trust the picture over it. The same two age
+    lines as AI 幫我寫動作: the tagger looks first - at the picture and at the
+    hints - and what the model wrote is scanned again.
+    """
+    hints = hints if isinstance(hints, str) else ""
+    hints = ", ".join(h.strip()[:60] for h in hints.replace("\n", ",").split(",")
+                      if h.strip())[:2000]
+    reader = _reader_or_400()
+    picture, _alpha, _mode = _open_still(await image.read(), "圖片")
+    await _age_gate(picture, hints)
+    answer = await _ask_reader(reader, picture, reverse.natural_prompt(hints),
+                               max_length=reverse.NATURAL_MAX_TOKENS, prefix="natural")
+    text = reverse.natural_from(answer)
+    if not text:
+        raise HTTPException(502, "模型沒有寫出描述。再按一次試試。")
+    if reasons := mangaread.blocked_words(text):
+        raise HTTPException(400, f"模型寫的描述裡有未成年相關的字（{'、'.join(reasons)}），不採用。")
+    return JSONResponse({"prompt": text, "reader": reader.label})
 
 
 # Which installed models an anime project uses. The checkpoints in order of
@@ -5700,15 +5757,20 @@ async def promptbook_delete_source(source: str) -> JSONResponse:
 
 @app.get("/api/taggers")
 async def list_taggers() -> JSONResponse:
-    here = set(tags.installed(config.MODELS_DIR))
+    usable = tags.installed(config.MODELS_DIR)
+    here = set(usable)
+    on_disk = set(tags.present(config.MODELS_DIR))
     return JSONResponse(
         {
             "taggers": [
-                {"id": t.id, "label": t.label, "note": t.note, "size": t.size,
-                 "installed": t.id in here}
+                {"id": t.id, "label": t.label, "note": t.note, "size": t.size, "kind": t.kind,
+                 "installed": t.id in here,
+                 # PixAI downloaded, but with no WD tagger beside it to do the age check.
+                 "needs_wd": t.id in on_disk and t.id not in here,
+                 "runtime": _has_onnx() if t.kind == "wd" else pixai.available()}
                 for t in tags.TAGGERS
             ],
-            "installed": sorted(here),
+            "installed": usable,          # WD first: [0] is what the age check runs
             "runtime": _has_onnx(),
         }
     )
@@ -5742,7 +5804,7 @@ async def download_tagger(tagger_id: str) -> JSONResponse:
 
 @app.post("/api/inspect")
 async def inspect(image: UploadFile, tagger: str = Form(""),
-                  threshold: float = Form(tags.DEFAULT_GENERAL)) -> JSONResponse:
+                  threshold: float = Form(0.0)) -> JSONResponse:
     """What made this image, and what is in it.
 
     Two answers with very different standing, so they are returned separately
@@ -5765,8 +5827,16 @@ async def inspect(image: UploadFile, tagger: str = Form(""),
 
 
 async def _inspect_picture(picture: Image.Image, found, tagger: str, threshold: float) -> dict:
-    """The shared body of 看圖猜設定, for an upload or a picture fetched from a link."""
+    """The shared body of 看圖猜設定, for an upload or a picture fetched from a link.
+
+    `threshold` 0 (what the page sends) means the chosen tagger's own: WD
+    and PixAI are calibrated very differently.
+    """
+    here = tags.installed(config.MODELS_DIR)
+    chosen = tagger if tagger in here else (here[0] if here else "")
     result: dict = {
+        "tagger": chosen,
+        "taggers": [{"id": t, "label": tags.BY_ID[t].label} for t in here],
         "size": list(picture.size),
         "metadata": found.public(),
         "tags": None,
@@ -5778,15 +5848,13 @@ async def _inspect_picture(picture: Image.Image, found, tagger: str, threshold: 
         "blocked": [],
     }
 
-    here = tags.installed(config.MODELS_DIR)
-    chosen = tagger if tagger in here else (here[0] if here else "")
     if chosen:
         try:
             loop = asyncio.get_running_loop()
             guess = await loop.run_in_executor(
                 None, tags.describe, picture,
                 tags.folder(config.MODELS_DIR, chosen),
-                max(0.05, min(float(threshold), 0.95)),
+                max(0.05, min(float(threshold), 0.95)) if threshold and threshold > 0 else None,
             )
             result["tags"] = guess.public()
             result["suggest_model"] = tags.suggest_model(guess)
@@ -5806,6 +5874,14 @@ async def _inspect_picture(picture: Image.Image, found, tagger: str, threshold: 
     # not something this app will help reproduce, by description or by LoRA.
     guess = result.pop("_guess", None)
     stop = (reverse.blocked(guess) if guess else []) + reverse.blocked_text(found.prompt)
+    unchecked = False
+    if guess is not None and tags.BY_ID[chosen].kind != "wd":
+        try:
+            stop += await _wd_blocked(picture)
+        except Exception as exc:  # noqa: BLE001 - no age check, no tags and no recipe
+            result.update({"tags": None, "lora_hints": [], "suggest_model": "", "rating_label": "",
+                           "tagger_error": f"年齡檢查（WD 分析模型）沒跑成，所以不顯示結果：{type(exc).__name__}"})
+            guess, unchecked = None, True
     if stop:
         result.update({
             "blocked": sorted(set(stop)), "tags": None, "lora_hints": [], "recipe": None,
@@ -5813,6 +5889,8 @@ async def _inspect_picture(picture: Image.Image, found, tagger: str, threshold: 
             "tagger_error": "這張圖看起來有未成年人物（"
                             + "、".join(sorted(set(stop))) + "）。這個 app 不做這類內容的反推。",
         })
+        return result
+    if unchecked:
         return result
     result["recipe"] = reverse.recipe(found, guess, picture.size).public()
 
@@ -5892,9 +5970,9 @@ async def inspect_civitai(payload: dict = Body(default={})) -> JSONResponse:
     picture.convert("RGB").save(config.STAGING_DIR / name, "PNG")
     tagger = str(payload.get("tagger") or "")
     try:
-        threshold = float(payload.get("threshold") or tags.DEFAULT_GENERAL)
+        threshold = float(payload.get("threshold") or 0)
     except (TypeError, ValueError):
-        threshold = tags.DEFAULT_GENERAL
+        threshold = 0.0
     result = await _inspect_picture(picture, found, tagger, threshold)
     result["civitai"] = {"id": image_id, "page": f"https://civitai.com/images/{image_id}",
                          "file": f"/api/inspect/civitai/file/{name}",
@@ -5916,6 +5994,16 @@ def _tagger_or_400(tagger: str) -> tuple[str, Path]:
     if not chosen:
         raise HTTPException(400, "還沒下載看圖分析模型（到「模型」分頁下載，約 380MB）。")
     return chosen, tags.folder(config.MODELS_DIR, chosen)
+
+
+async def _blocked_by(picture: Image.Image, chosen: str, guess: tags.Guess) -> list[str]:
+    """The age check for a picture `chosen` described: its own tags, and the
+    WD tagger's whenever `chosen` is not a WD tagger (PixAI's vocabulary has
+    only 6 of the 18 tags the check looks for)."""
+    stop = reverse.blocked(guess)
+    if tags.BY_ID[chosen].kind != "wd":
+        stop += await _wd_blocked(picture)
+    return sorted(set(stop))
 
 
 async def _read_picture(upload: UploadFile) -> Image.Image:
@@ -5962,14 +6050,15 @@ async def reverse_loras(image: UploadFile, tagger: str = Form(""),
     each). The page says so before it is pressed.
     """
     picture = await _read_picture(image)
-    _chosen, base = _tagger_or_400(tagger)
+    chosen, base = _tagger_or_400(tagger)
     loop = asyncio.get_running_loop()
     try:
         guess = await loop.run_in_executor(None, tags.describe, picture, base)
         target = await loop.run_in_executor(None, tags.vector, picture, base)
+        stop = await _blocked_by(picture, chosen, guess)
     except ImportError:
         raise HTTPException(400, "缺少 onnxruntime 套件。跑一次 update.bat 或 install.bat。")
-    if stop := reverse.blocked(guess):
+    if stop:
         raise HTTPException(400, "這張圖看起來有未成年人物（" + "、".join(stop)
                             + "）。這個 app 不做這類內容的反推。")
     model_id = model if model in reverse.BASES else tags.suggest_model(guess)
@@ -6000,9 +6089,12 @@ async def reverse_compare(image: UploadFile, job: str = Form(""),
         raise HTTPException(400, "這個成品不是圖片")
     attempt = Image.open(path)
     attempt.load()
-    _chosen, base = _tagger_or_400(tagger)
+    chosen, base = _tagger_or_400(tagger)
     loop = asyncio.get_running_loop()
     a_guess = await loop.run_in_executor(None, tags.describe, original, base)
+    if stop := await _blocked_by(original, chosen, a_guess):
+        raise HTTPException(400, "這張圖看起來有未成年人物（" + "、".join(stop)
+                            + "）。這個 app 不做這類內容的反推。")
     b_guess = await loop.run_in_executor(None, tags.describe, attempt, base)
     a_vec = await loop.run_in_executor(None, tags.vector, original, base)
     b_vec = await loop.run_in_executor(None, tags.vector, attempt, base)
@@ -6531,7 +6623,7 @@ async def reverse_approach(image: UploadFile, base: str = Form("{}"), prompt: st
                            benchmark: str = Form(""), tagger: str = Form("")) -> JSONResponse:
     """Start trying to make this picture again, round after round."""
     picture = await _read_picture(image)
-    _chosen, tagger_base = _tagger_or_400(tagger)
+    chosen, tagger_base = _tagger_or_400(tagger)
     try:
         settings = json.loads(base or "{}")
     except ValueError:
@@ -6550,9 +6642,10 @@ async def reverse_approach(image: UploadFile, base: str = Form("{}"), prompt: st
     try:
         orig_guess = await loop.run_in_executor(None, tags.describe, picture, tagger_base)
         orig_vec = await loop.run_in_executor(None, tags.vector, picture, tagger_base)
+        stop = await _blocked_by(picture, chosen, orig_guess)
     except ImportError:
         raise HTTPException(400, "缺少 onnxruntime 套件。跑一次 update.bat 或 install.bat。")
-    if stop := reverse.blocked(orig_guess) + reverse.blocked_text(prompt):
+    if stop := stop + reverse.blocked_text(prompt):
         raise HTTPException(400, "這張圖看起來有未成年人物（" + "、".join(sorted(set(stop)))
                             + "）。這個 app 不做這類內容。")
     orig_style = reverse.style_signature(picture)
@@ -6568,7 +6661,7 @@ async def reverse_approach(image: UploadFile, base: str = Form("{}"), prompt: st
         max_rounds=rounds, per_round=per_round, target=target,
         start_from_original=from_original.lower() in ("1", "true", "on", "yes"),
         denoise=denoise, benchmark=benchmark.lower() in ("1", "true", "on", "yes"),
-        zero_negative=model.zero_negative)
+        zero_negative=model.zero_negative, natural=model.tag_style == "natural")
     run.original = f"approach-{run.id}.png"
     config.STAGING_DIR.mkdir(parents=True, exist_ok=True)
     _prune_staged("approach-", {r.original for r in APPROACH.runs.values() if r.original})

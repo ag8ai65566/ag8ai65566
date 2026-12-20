@@ -33,9 +33,13 @@ from pathlib import Path
 
 from registry import ModelFile
 
-# Category ids in selected_tags.csv.
+# Category ids in selected_tags.csv - danbooru's own numbers. The WD taggers
+# use 0, 4 and 9; pixai.py maps its groups onto the same numbers.
 CAT_GENERAL = 0
+CAT_STYLE = 1          # danbooru's "artist"
+CAT_COPYRIGHT = 3
 CAT_CHARACTER = 4
+CAT_META = 5
 CAT_RATING = 9
 
 # SmilingWolf's own defaults for the v3 taggers.
@@ -50,6 +54,11 @@ class Tagger:
     model: ModelFile
     labels: ModelFile
     note: str
+    # "wd": SmilingWolf's ONNX taggers, run on the CPU, and the only kind the
+    # age check trusts. "pixai": pixai.py, PyTorch, a describer only.
+    kind: str = "wd"
+    general: float = DEFAULT_GENERAL      # the thresholds this tagger was calibrated at
+    character: float = DEFAULT_CHARACTER
 
     @property
     def size(self) -> int:
@@ -68,6 +77,9 @@ def _tagger(tagger_id: str, label: str, repo: str, size: int, note: str) -> Tagg
     )
 
 
+PIXAI_ID = "pixai-v1"
+
+
 TAGGERS: list[Tagger] = [
     _tagger(
         "wd-vit-v3", "WD ViT v3（推薦）", "SmilingWolf/wd-vit-tagger-v3", 378536310,
@@ -80,6 +92,23 @@ TAGGERS: list[Tagger] = [
     _tagger(
         "wd-eva02-v3", "WD EVA02 Large v3", "SmilingWolf/wd-eva02-large-tagger-v3", 1260435999,
         "1.2GB。最準，但慢，CPU 上一張要十幾秒。",
+    ),
+    # Last, so that installed()[0] - what every age check runs - is always a
+    # WD tagger. See pixai.py for what it is and why it is run by our own code.
+    Tagger(
+        id=PIXAI_ID, label="PixAI Tagger v1.0（2026-09，要搭配一個 WD）",
+        model=ModelFile("pixai-labs/pixai-tagger-v1.0", "model.safetensors",
+                        f"taggers/{PIXAI_ID}", 1_945_425_796),
+        labels=ModelFile("pixai-labs/pixai-tagger-v1.0", "config.json",
+                         f"taggers/{PIXAI_ID}", 693_918),
+        # Measured 2026-12-19 on 17 ComfyUI pictures whose prompts were the answer
+        # key (361 tags): 65.7% found at its threshold vs WD EVA02's 59.6%, 47.1%
+        # vs 44.9% within each one's top 25. Better, not by much - so not 推薦.
+        note="1.95GB。3 萬個標籤，多了「作品」和「畫風（畫師）」兩類。實測 17 張有提詞的圖，"
+             "抓到提詞標籤的比例比 WD EVA02 稍高（66% 對 60%）。用顯示卡跑一張不到 1 秒"
+             "（第一次要先讀檔，傳統硬碟上約 1 分鐘；沒有顯示卡一張約 20 秒）。"
+             "只拿來描述圖，年齡檢查還是交給 WD，所以要先裝一個 WD 才能用。",
+        kind="pixai", general=0.17, character=0.27,
     ),
 ]
 
@@ -94,13 +123,27 @@ def folder(models_dir: Path, tagger_id: str) -> Path:
     return models_dir / "taggers" / tagger_id
 
 
-def installed(models_dir: Path) -> list[str]:
+def present(models_dir: Path) -> list[str]:
+    """Taggers whose files are on disk, usable or not."""
     out = []
     for tagger in TAGGERS:
         base = folder(models_dir, tagger.id)
-        if (base / "model.onnx").is_file() and (base / "selected_tags.csv").is_file():
+        if (base / tagger.model.name).is_file() and (base / tagger.labels.name).is_file():
             out.append(tagger.id)
     return out
+
+
+def installed(models_dir: Path) -> list[str]:
+    """Taggers that can be used, WD first.
+
+    PixAI counts only next to a WD tagger: the age check is always a WD
+    tagger's (its vocabulary has the tags BLOCKED_TAGS names; PixAI's has 6 of
+    18), and every caller that checks takes installed()[0].
+    """
+    here = present(models_dir)
+    if not any(BY_ID[t].kind == "wd" for t in here):
+        return []
+    return here
 
 
 # -- inference ---------------------------------------------------------------
@@ -138,6 +181,10 @@ class Guess:
     characters: list[tuple[str, float]] = field(default_factory=list)
     rating: str = ""
     ratings: list[tuple[str, float]] = field(default_factory=list)
+    # Only PixAI reports these two; WD folds series names into the character tag.
+    copyrights: list[tuple[str, float]] = field(default_factory=list)
+    styles: list[tuple[str, float]] = field(default_factory=list)
+    tagger: str = ""
 
     @property
     def prompt(self) -> str:
@@ -176,20 +223,41 @@ class Guess:
             "rating": self.rating,
             "ratings": [{"name": n, "p": round(p, 3)} for n, p in self.ratings],
             "parts": self.parts(),
+            "copyrights": [{"name": to_prompt(n), "raw": n, "p": round(p, 3)}
+                           for n, p in self.copyrights],
+            "styles": [{"name": to_prompt(n), "raw": n, "p": round(p, 3)} for n, p in self.styles],
+            "tagger": self.tagger,
         }
+
+
+# PixAI's own calibrated thresholds for its two extra groups (config.json,
+# category_best_threshold). Few of either are worth showing.
+COPYRIGHT_THRESHOLD = 0.24
+STYLE_THRESHOLD = 0.15
 
 
 def describe(
     image,
     base: Path,
-    general_threshold: float = DEFAULT_GENERAL,
-    character_threshold: float = DEFAULT_CHARACTER,
+    general_threshold: float | None = None,
+    character_threshold: float | None = None,
     limit: int = 40,
 ) -> Guess:
-    """Danbooru tags for a PIL image."""
-    scores, names, cats = _scores(image, base)
+    """Danbooru tags for a PIL image.
 
-    guess = Guess()
+    A threshold left out is the tagger's own calibrated one: 0.35 / 0.85 for
+    the WD taggers, 0.17 / 0.27 for PixAI, whose scores run lower.
+    """
+    import kaloscope  # lazily: kaloscope -> artists, and nothing here needs them otherwise
+
+    scores, names, cats = _scores(image, base)
+    tagger = BY_ID.get(Path(base).name)
+    if general_threshold is None:
+        general_threshold = tagger.general if tagger else DEFAULT_GENERAL
+    if character_threshold is None:
+        character_threshold = tagger.character if tagger else DEFAULT_CHARACTER
+
+    guess = Guess(tagger=tagger.id if tagger else "")
     general: list[tuple[str, float]] = []
     characters: list[tuple[str, float]] = []
     for score, name, category in zip(scores, names, cats):
@@ -200,8 +268,17 @@ def describe(
             characters.append((name, value))
         elif category == CAT_GENERAL and value >= general_threshold:
             general.append((name, value))
+        elif category == CAT_COPYRIGHT and value >= COPYRIGHT_THRESHOLD:
+            guess.copyrights.append((name, value))
+        elif (category == CAT_STYLE and value >= STYLE_THRESHOLD
+              and name not in kaloscope.WITHHELD):
+            # The artists this app never offers are in PixAI's list; they
+            # never leave this function.
+            guess.styles.append((name, value))
     guess.general = sorted(general, key=lambda x: -x[1])[:limit]
     guess.characters = sorted(characters, key=lambda x: -x[1])[:8]
+    guess.copyrights = sorted(guess.copyrights, key=lambda x: -x[1])[:5]
+    guess.styles = sorted(guess.styles, key=lambda x: -x[1])[:5]
     guess.ratings.sort(key=lambda x: -x[1])
     guess.rating = guess.ratings[0][0] if guess.ratings else ""
     return guess
@@ -211,6 +288,10 @@ def _scores(image, base: Path):
     """The tagger's raw output: one probability per label, plus the labels."""
     import numpy as np
     from PIL import Image
+
+    if (Path(base) / "model.safetensors").is_file() and not (Path(base) / "model.onnx").is_file():
+        import pixai
+        return pixai.scores(image, Path(base))
 
     session, names, cats, size = _load(base)
 
@@ -240,7 +321,10 @@ def vector(image, base: Path):
     import numpy as np
 
     scores, _names, cats = _scores(image, base)
-    keep = np.array([c != CAT_RATING for c in cats])
+    # Content and characters only. For WD that is everything but the rating;
+    # PixAI's artist, series and meta guesses are left out too, so the two
+    # taggers' "how alike" mean the same thing (style has its own measure).
+    keep = np.array([c in (CAT_GENERAL, CAT_CHARACTER) for c in cats])
     return np.asarray(scores, dtype=np.float32)[keep]
 
 

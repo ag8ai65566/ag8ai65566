@@ -3380,6 +3380,7 @@ def test_inspect_image() -> None:
           "each tagger downloads to its own folder (all are named model.onnx)")
     check(all(t.model.folder == t.labels.folder for t in tags.TAGGERS),
           "weights and labels land together")
+    _test_pixai_tagger()
 
     guess = tags.Guess(general=[("1girl", 0.9), ("long_hair", 0.8)],
                        characters=[("rem_(re:zero)", 0.9)])
@@ -3394,6 +3395,141 @@ def test_inspect_image() -> None:
     check([h["name"] for h in hints] == ["a.safetensors"],
           "only LoRAs whose trigger words appear are hinted")
     check(hints[0]["matched"] == ["long hair"], "…and it says which word matched")
+
+
+def _test_pixai_tagger() -> None:
+    """PixAI Tagger v1.0: a describer next to the WD taggers, never the age check.
+
+    The real weights are a 1.95GB download and are not used here: the network
+    is built small from the same code, and the tagger's output is scripted.
+    Checked against the real weights on 2026-12-19 (see docs/handoff.md).
+    """
+    import tempfile
+
+    import kaloscope
+    import pixai
+    import reverse
+    import tags
+
+    section("PixAI tagger")
+    entry = tags.get(tags.PIXAI_ID)
+    check(entry is not None and entry.kind == "pixai" and tags.TAGGERS[-1] is entry
+          and all(t.kind == "wd" for t in tags.TAGGERS[:-1]),
+          "PixAI is listed last, after every WD tagger")
+    check(entry.model.name == "model.safetensors" and entry.labels.name == "config.json"
+          and entry.model.size == pixai.WEIGHTS_SIZE and entry.labels.size == pixai.CONFIG_SIZE,
+          "…its weights are a safetensors file and its labels come from config.json, sizes from the HF API")
+    check("推薦" not in entry.label and "WD" in entry.note,
+          "…it is not called the recommended one, and says it needs a WD tagger beside it")
+    code = (ROOT / "app" / "pixai.py").read_text(encoding="utf-8").split('"""', 2)[2]
+    check("trust_remote_code" not in code and "import timm" not in code and "from timm" not in code
+          and "exec(" not in code and "import_module" not in code
+          and "load_state_dict(state, strict=True" in code,
+          "the repo's own code is never run: weights only, loaded strictly into this app's network")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        models_dir = Path(tmp)
+        px = tags.folder(models_dir, tags.PIXAI_ID)
+        px.mkdir(parents=True)
+        (px / "model.safetensors").write_bytes(b"x")
+        (px / "config.json").write_text("{}", encoding="utf-8")
+        check(tags.present(models_dir) == [tags.PIXAI_ID] and tags.installed(models_dir) == [],
+              "PixAI alone is downloaded but not usable: no WD tagger to do the age check")
+        wd = tags.folder(models_dir, "wd-eva02-v3")
+        wd.mkdir(parents=True)
+        (wd / "model.onnx").write_bytes(b"x")
+        (wd / "selected_tags.csv").write_text("x", encoding="utf-8")
+        here = tags.installed(models_dir)
+        check(here == ["wd-eva02-v3", tags.PIXAI_ID],
+              f"with a WD tagger it counts, and the WD one comes first - [0] is what the age check runs ({here})")
+
+        # The labels: six groups, mapped onto danbooru's category numbers.
+        cfg = {"tags": ["long_hair", "smile", "rem_(re:zero)", "re:zero", "kedama_milk", "some_artist",
+                        "highres", "rating:g", "rating:s", "rating:q", "rating:e"],
+               "tags_split": [["general", 2], ["character", 1], ["copyright", 1], ["style", 2],
+                              ["meta", 1], ["rating", 4]],
+               "num_classes": 11}
+        (px / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        names, cats, _ = pixai.read_labels(px)
+        check(cats == [0, 0, 4, 3, 1, 1, 5, 9, 9, 9, 9] and names[-4:] == ["general", "sensitive",
+                                                                          "questionable", "explicit"],
+              f"PixAI's groups become danbooru's numbers and its ratings the WD names ({cats})")
+        (px / "config.json").write_text(json.dumps({**cfg, "num_classes": 12}), encoding="utf-8")
+        try:
+            pixai.read_labels(px)
+            check(False, "a config whose counts do not add up is refused")
+        except ValueError:
+            check(True, "a config whose counts do not add up is refused")
+
+        import numpy as np
+        real_scores = tags._scores
+        tags._scores = lambda image, base: (
+            np.array([0.20, 0.10, 0.30, 0.50, 0.99, 0.40, 0.90, 0.10, 0.80, 0.05, 0.01]), names, cats)
+        try:
+            g = tags.describe(None, px)
+            check([n for n, _ in g.general] == ["long_hair"] and [n for n, _ in g.characters] == ["rem_(re:zero)"],
+                  "PixAI's own thresholds apply when none is given (0.17 general, 0.27 character)")
+            check([n for n, _ in g.copyrights] == ["re:zero"] and [n for n, _ in g.styles] == ["some_artist"],
+                  "the series and the drawing style are reported too")
+            check(all(n not in kaloscope.WITHHELD for n, _ in g.styles) and "kedama_milk" in kaloscope.WITHHELD,
+                  "an artist this app never offers is dropped, however sure the tagger is")
+            check(g.rating == "sensitive" and g.tagger == tags.PIXAI_ID, "the rating reads as the WD one does")
+            pub = g.public()
+            check(pub["styles"][0]["name"] == "some artist" and pub["copyrights"][0]["name"] == "re:zero",
+                  "…and both are on the wire, spelled for a prompt")
+            check(tags.vector(None, px).shape == (3,), "how-alike uses content and characters only")
+            check([n for n, _ in tags.describe(None, px, 0.05).general] == ["long_hair", "smile"],
+                  "a threshold the page sends still wins")
+            check(reverse.blocked(tags.Guess(general=[("child", 0.9)])) == ["child"],
+                  "the age check reads WD's vocabulary")
+        finally:
+            tags._scores = real_scores
+
+    if not pixai.available():
+        print("  （這台沒有 PyTorch，略過 PixAI 網路結構的測試）")
+        return
+    import torch
+
+    from PIL import Image as PILImage
+    small = {"embed_dim": 64, "num_heads": 4, "patch_size": 14, "img_size": 168, "window_size": 4,
+             "pretrain_img_size": 56, "global_att_blocks": [1, 3], "depth": 4, "mlp_ratio": 4.625,
+             "num_classes": 7, "rope_pt_size": None, "use_rope": True, "use_interp_rope": True,
+             "use_abs_pos": True, "tile_abs_pos": True, "retain_cls_token": False,
+             "pretrain_use_cls_token": True, "ln_pre": True, "ln_post": False, "bias_patch_embed": False,
+             "qkv_bias": True, "act_layer": "GELU", "norm_layer": "LayerNorm", "rel_pos_blocks": [],
+             "init_values": None}
+    net = pixai.build(small)
+    keys = set(net.state_dict())
+    want = {"patch_embed.proj.weight", "pos_embed", "ln_pre.weight", "blocks.0.norm1.weight",
+            "blocks.0.attn.qkv.weight", "blocks.0.attn.proj.bias", "blocks.3.mlp.fc1.weight",
+            "blocks.3.mlp.fc2.bias", "head_pool.q", "head_pool.kv.weight", "head_pool.norm.bias",
+            "head_pool.pos_embed", "head_pool.proj.weight", "head.weight"}
+    check(want <= keys and not any("cis" in k for k in keys),
+          "the network's weights are named as in the official checkpoint (and the rotary tables are not weights)")
+    check(net.state_dict()["blocks.0.mlp.fc1.weight"].shape == (int(64 * 4.625), 64)
+          and net.state_dict()["pos_embed"].shape == (1, 17, 64)
+          and net.state_dict()["head_pool.pos_embed"].shape == (144, 64),
+          "…with the official shapes: the odd 4.625 MLP, a class-token slot, a pooling grid per token")
+    check(net.blocks[0].attn.cis.shape == (16, 8) and net.blocks[1].attn.cis.shape == (144, 8),
+          "window blocks see a 4x4 window, global blocks the whole 12x12 grid")
+    with torch.inference_mode():
+        out = net(torch.zeros(1, 3, 168, 168))
+        half = net.bfloat16()(torch.zeros(1, 3, 168, 168, dtype=torch.bfloat16))
+    check(tuple(out.shape) == (1, 7) and tuple(half.shape) == (1, 7)
+          and net.blocks[0].attn.cis.dtype == torch.complex64,
+          "a picture in gives one score per label, also in bf16 - and the rotary tables stay complex")
+    for key, value in (("use_rope", False), ("rel_pos_blocks", [0]), ("window_size", 5)):
+        try:
+            pixai.build({**small, key: value})
+            check(False, f"a model this code does not know ({key}) is refused, not run wrong")
+        except ValueError:
+            check(True, f"a model this code does not know ({key}) is refused, not run wrong")
+
+    clear = PILImage.new("RGBA", (100, 50), (0, 0, 0, 0))
+    x = pixai.preprocess(clear, 168)
+    check(tuple(x.shape) == (3, 168, 168), "a picture is fitted into the model's square")
+    check(abs(float(x[:, 84, 84].mean()) - 1.0) < 1e-4 and abs(float(x[:, 2, 84].mean()) + 1.0) < 1e-4,
+          "transparency becomes white, the padding around a wide picture black, as upstream does")
 
 
 async def test_comics() -> None:
@@ -8346,6 +8482,50 @@ async def test_reverse() -> None:
         check(res["recipe"] and not res["recipe"]["exact"] and res["recipe"]["model_id"] == "illustrious",
               "the inspector returns a recipe for an ordinary picture")
 
+        # -- PixAI describes, a WD tagger still does the age check
+        section("反推: PixAI describes, WD checks")
+        tags.installed = lambda _d: ["wd-vit-v3", "pixai-v1"]
+        asked: list = []
+
+        def by_tagger(wd_says):
+            def describe(pic, base, *a, **k):
+                asked.append((Path(base).name, a[:1]))
+                return guess if Path(base).name == "pixai-v1" else wd_says
+            return describe
+        tags.describe = by_tagger(guess)
+        res = json.loads((await server.inspect(upload(png("red")), "pixai-v1", 0)).body)
+        check(res["tagger"] == "pixai-v1" and res["tags"] and res["recipe"],
+              "the page can choose PixAI to describe the picture")
+        check([t["id"] for t in res["taggers"]] == ["wd-vit-v3", "pixai-v1"],
+              "…and is told which taggers it can choose from, WD first")
+        check(("pixai-v1", (None,)) in asked and ("wd-vit-v3", (tags.DEFAULT_GENERAL,)) in asked,
+              f"…described at PixAI's own threshold, and checked by WD at WD's ({asked})")
+        tags.describe = by_tagger(young)
+        res = json.loads((await server.inspect(upload(png("red")), "pixai-v1", 0)).body)
+        check(res["blocked"] == ["child"] and res["tags"] is None and res["recipe"] is None,
+              "a picture WD finds a minor in is refused even though PixAI described it")
+        for call in (lambda: server.reverse_loras(upload(png("red")), "pixai-v1", ""),
+                     lambda: server.reverse_compare(upload(png("red")), "nope", "pixai-v1")):
+            try:
+                await call()
+                check(False, "…and so is every other 反推 step with PixAI chosen")
+            except HTTPException as exc:
+                check("未成年" in str(exc.detail) or "找不到" in str(exc.detail),
+                      "…and so is every other 反推 step with PixAI chosen")
+
+        def broken_wd(pic, base, *a, **k):
+            if Path(base).name != "pixai-v1":
+                raise RuntimeError("onnx")
+            return guess
+        tags.describe = broken_wd
+        res = json.loads((await server.inspect(upload(png("red")), "pixai-v1", 0)).body)
+        check(res["tags"] is None and res["recipe"] is None and "年齡檢查" in res["tagger_error"],
+              "if the WD check cannot run, PixAI's tags are not shown either")
+        tags.installed = lambda _d: ["wd-vit-v3"]
+        tags.describe = lambda pic, base, *a, **k: guess
+        res = json.loads((await server.inspect(upload(png("red")), "pixai-v1", 0)).body)
+        check(res["tagger"] == "wd-vit-v3", "a tagger that is not installed falls back to the WD one")
+
         out = json.loads((await server.reverse_resolve({"metadata": {
             "model": "noob", "loras": [{"name": "bluewash", "hash": "0000000001; DROP"}]}})).body)
         check(any(r.get("name") == "bluewash" for r in out["resources"]),
@@ -8707,6 +8887,19 @@ async def test_approach() -> None:
     check(len(changes) == 2, "…and both changes are reported in words")
     p, n, _ = approach.refine("a", "", [], ["glasses"], zero_negative=True)
     check(n == "", "a model with no negative prompt gets none")
+    start = "A woman with long red hair sits on a bench, smiling, in soft evening light."
+    p, n, changes = approach.refine(start, "", [r"rem \(re:zero\)", "hat", "evening light"], ["glasses", "bench"],
+                                    zero_negative=False, protected=start, natural=True)
+    check(p.startswith(start) and p.endswith("Also rem (re:zero), hat.") and "\\" not in p,
+          f"on a model that reads sentences the description is kept and what is missing follows in plain words ({p})")
+    check(n == "glasses" and changes[0].startswith("描述補上"),
+          f"…words already in the description are not added again or pushed into the negative ({n})")
+    again, _, _ = approach.refine(p, n, ["hat", "scarf"], [], zero_negative=False, protected=start, natural=True)
+    check(again.count("hat") == 1 and again.endswith("Also scarf."), f"…and a second round adds only what is new ({again})")
+    run = approach.new_run(original="", base={}, prompt=start, negative="", max_rounds=2, per_round=1,
+                           target=0.9, start_from_original=False, denoise=0.45, benchmark=False,
+                           zero_negative=True, natural=True)
+    check(run.natural and run.public()["natural"], "the run remembers it is on a sentence model")
     check(approach.next_denoise(0.45, 0.6, 0.9)[0] == 0.4, "a drifted layout lowers the denoise")
     check(approach.next_denoise(0.45, 0.9, 0.4)[0] == 0.5, "right layout, wrong content raises it")
     check(approach.next_denoise(0.3, 0.1, 0.9)[0] == 0.3, "…never below the floor")
@@ -12100,14 +12293,63 @@ async def test_manga_anime() -> None:
             check(False, "a motion that puts a child in frame is refused")
         except HTTPException as exc:
             check("小女孩" in str(exc.detail), "a motion that puts a child in frame is refused")
-        tags.describe = lambda pic, base, *a, **k: tags.Guess(general=[("1girl", 0.9), ("child", 0.9)])
+        # 反推 as sentences: the same model, the same two lines.
+        section("one picture → a prompt in sentences")
+        import reverse
+        ask = reverse.natural_prompt("1boy, katana, black_hair")
+        check("katana, black_hair" in ask and "Do not guess or mention anyone's age" in ask
+              and "image tagger" not in reverse.natural_prompt(""),
+              "the instruction carries the tags as hints, and forbids guessing ages")
+        check("trust the picture" in ask and "watermarks" in ask, "…the picture wins over the tags; no lettering")
+        check(reverse.natural_from('<think>hmm</think>Prompt: "An anime **illustration** of a man\n\nin baby blue."')
+              == "An anime illustration of a man in pale blue.",
+              "the answer is cleaned: no reasoning, label, quotes or markdown - and 'baby blue' is a colour")
+        check(reverse.natural_from("I'm sorry, I can't help with that.") == "",
+              "a refusal is not passed off as a prompt")
+        long = "A man stands. " * 200
+        check(len(reverse.natural_from(long)) <= reverse.NATURAL_MAX_CHARS and reverse.natural_from(long).endswith("."),
+              "a runaway answer is cut at a sentence end")
+        fake.text_reply = ('Prompt: "An anime illustration of a man with short black hair holding a katana '
+                           'in a rainy street at night, low angle, cold blue light."')
+        frees = fake.frees
+        out = json.loads((await server.reverse_natural(upload("x.png", drawn().convert("RGB")),
+                                                       "1boy, katana, black hair")).body)
+        check(out["prompt"].startswith("An anime illustration of a man") and out["reader"],
+              f"/api/reverse/natural returns the description for the box ({out['prompt'][:40]})")
+        last = [n for g in fake.graphs for n in g.values() if n["class_type"] == "TextGenerateV2"][-1]
+        check("katana" in last["inputs"]["prompt"] and last["inputs"]["max_length"] == reverse.NATURAL_MAX_TOKENS,
+              "the tag list goes in as hints; the answer is kept to a paragraph")
+        check(fake.frees > frees, "the reader is unloaded afterwards")
+        fake.text_reply = "A child plays in the rain."
+        try:
+            await server.reverse_natural(upload("x.png", drawn().convert("RGB")), "")
+            check(False, "a description with a child in it is refused")
+        except HTTPException as exc:
+            check("child" in str(exc.detail), "a description with a child in it is refused")
         asked_before = len(fake.graphs)
         try:
-            await server.motion_suggest(upload("x.png", drawn().convert("RGB")), "")
-            check(False, "a picture the tagger calls a child is refused")
+            await server.reverse_natural(upload("x.png", drawn().convert("RGB")), "1girl, loli")
+            check(False, "hints with a minor tag are refused")
         except HTTPException as exc:
-            check("child" in str(exc.detail) and len(fake.graphs) == asked_before,
-                  "a picture the tagger calls a child is refused before the model sees it")
+            check("loli" in str(exc.detail) and len(fake.graphs) == asked_before,
+                  "hints with a minor tag are refused before the model sees the picture")
+        fake.text_reply = "I cannot describe this image."
+        try:
+            await server.reverse_natural(upload("x.png", drawn().convert("RGB")), "")
+            check(False, "a refusal comes back as a message, not a prompt")
+        except HTTPException as exc:
+            check(exc.status_code == 502, "a refusal comes back as a message, not a prompt")
+
+        tags.describe = lambda pic, base, *a, **k: tags.Guess(general=[("1girl", 0.9), ("child", 0.9)])
+        asked_before = len(fake.graphs)
+        for ask_model in (lambda: server.motion_suggest(upload("x.png", drawn().convert("RGB")), ""),
+                          lambda: server.reverse_natural(upload("x.png", drawn().convert("RGB")), "")):
+            try:
+                await ask_model()
+                check(False, "a picture the tagger calls a child is refused")
+            except HTTPException as exc:
+                check("child" in str(exc.detail) and len(fake.graphs) == asked_before,
+                      "a picture the tagger calls a child is refused before the model sees it")
     finally:
         (server.client, tags.installed, tags.describe, server._anime_models,
          server.installed_controlnets, server._queue_keyframe, server._queue_video) = saved
@@ -12138,6 +12380,12 @@ async def test_manga_anime() -> None:
     check("flow: !!s.flow" in html, "saving the shot table keeps which shots flow on")
     check('id="qksuggest"' in html and "/api/motion/suggest" in html,
           "the 做一段影片 card has AI 幫我寫動作")
+    check("/api/reverse/natural" in html and 'id="inspnatural"' in html and 'id="inspusenat"' in html,
+          "看圖猜設定 can write the prompt as sentences, and use it or not")
+    check("const prompt = inspectPrompt(d).text;" in html and "inspectPrompt(d);" in html,
+          "…套用 and 自動逼近 start from the same prompt")
+    check('id="insptagger"' in html and "form.append('tagger', d.tagger" in html,
+          "the tagger can be chosen per picture, and every 反推 step uses the chosen one")
     check('id="mganime"' in html and "/api/anime/detector/download" in html,
           "the 漫畫 → 動畫 card shows what anime mode needs, with the detector's download button")
 
