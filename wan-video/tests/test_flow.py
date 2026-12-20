@@ -12297,9 +12297,13 @@ async def test_manga_anime() -> None:
         section("one picture → a prompt in sentences")
         import reverse
         ask = reverse.natural_prompt("1boy, katana, black_hair")
-        check("katana, black_hair" in ask and "Do not guess or mention anyone's age" in ask
-              and "image tagger" not in reverse.natural_prompt(""),
-              "the instruction carries the tags as hints, and forbids guessing ages")
+        check("katana, black_hair" in ask and "image tagger" not in reverse.natural_prompt(""),
+              "the instruction carries the tags as hints")
+        check('"middle-aged", "elderly"' in ask and "Never guess a younger age" in ask
+              and '"young", "teen", "girl" or "boy"' in ask,
+              "ages only go up from adult: middle-aged and elderly may be said, nothing younger")
+        check(not mangaread.blocked_words("An elderly man and a middle-aged woman, an old fisherman."),
+              "…and the words it may now use do not trip the minor scan")
         check("trust the picture" in ask and "watermarks" in ask, "…the picture wins over the tags; no lettering")
         check(reverse.natural_from('<think>hmm</think>Prompt: "An anime **illustration** of a man\n\nin baby blue."')
               == "An anime illustration of a man in pale blue.",
@@ -12320,6 +12324,9 @@ async def test_manga_anime() -> None:
         check("katana" in last["inputs"]["prompt"] and last["inputs"]["max_length"] == reverse.NATURAL_MAX_TOKENS,
               "the tag list goes in as hints; the answer is kept to a paragraph")
         check(fake.frees > frees, "the reader is unloaded afterwards")
+        fake.text_reply = "A photo of an elderly fisherman with grey stubble and a flat cap at a harbour."
+        out = json.loads((await server.reverse_natural(upload("x.png", drawn().convert("RGB")), "1boy, old man")).body)
+        check("elderly fisherman" in out["prompt"], "a description that says 'elderly' comes through")
         fake.text_reply = "A child plays in the rain."
         try:
             await server.reverse_natural(upload("x.png", drawn().convert("RGB")), "")

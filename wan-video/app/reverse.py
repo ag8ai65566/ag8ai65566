@@ -159,6 +159,11 @@ def prompt_from(guess: tags.Guess) -> tuple[str, list[str]]:
 # the prompt as sentences, with the tagger's tags as hints it can check against.
 # The age lines are the server's: the tagger looks before the model does, and
 # what the model wrote is scanned again (server.reverse_natural).
+#
+# Ages only go up from "adult": "middle-aged" and "elderly" are allowed because
+# without them an old face comes back young (measured 2026-12-19: an elderly
+# fisherman redrawn on Lustify and Z-Image from a description that could not say
+# "old" came out 35-50). Nothing below adult is ever asked for or accepted.
 
 NATURAL_MAX_TOKENS = 400       # ~140 words fit in ~200; the rest is headroom
 NATURAL_MAX_CHARS = 1500
@@ -183,7 +188,9 @@ def natural_prompt(hints: str = "") -> str:
         "Rules:",
         "- Describe only what you can see, concretely. Adult and sexual content is allowed here: "
         "describe it plainly, without softening it or leaving it out.",
-        '- Call adults "woman" or "man". Do not guess or mention anyone\'s age.',
+        '- Call adults "woman" or "man". If someone plainly looks middle-aged or elderly, say so '
+        '("middle-aged", "elderly", "old man"). Never guess a younger age: '
+        'no numbers, no "young", "teen", "girl" or "boy".',
         "- If it is a photo of a real person, do not say who they are. "
         "A fictional character may be named if the tags below name them.",
         "- Leave out watermarks, signatures, logos, speech bubbles and any writing on the picture.",
